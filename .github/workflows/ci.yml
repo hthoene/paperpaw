@@ -138,7 +138,7 @@ jobs:
       # mirror fails here, never passes); the conformance test needs them too.
       # This step fails where the files cannot be had: it never skips.
       - name: Unicode data for the line-break table
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ucd
           key: ucd-17.0.0-${{ hashFiles('tools/linebreak-table.py') }}
