@@ -107,34 +107,142 @@ impl Open {
         done.and_then(|done| released.map(|()| done))
     }
 
-    /// Lays out the page after the one on show and keeps it for the next
-    /// forward turn (`forward`), which then only takes it. Nothing happens
-    /// where it is kept already, the page on show is not drawn with the
-    /// current settings, it is the last, or the host refuses.
+    /// Follow the trail in the direction of travel. After a reopen there
+    /// is no trail, so also try Back using a completed page index.
     pub(super) fn lay_ahead(&mut self, host: &Host<'_>, docs: &Documents) {
         let Some(page) = &self.page else {
             return;
         };
-        let end = (page.end.section, page.end.offset);
-        if self.ahead.is_some() || page.is_past_end() || end <= self.at {
+        if self.ahead.is_some() || page.is_past_end() || paperpaw_sdk::native::work::should_yield()
+        {
             return;
         }
         let Ok(setup) = self.settings.setup(host) else {
             return;
         };
-        let key = self.key(&setup);
-        if self.laid != Some(key) {
+        if self.laid != Some(self.key(&setup)) {
             return;
         }
-        if let Ok((page, false)) = self.lay_flagged(host, docs, &setup, end)
-            && !page.is_past_end()
+        let backward = self.reverse.as_ref().is_some_and(|p| p.requested > self.at);
+        let end = (page.end.section, page.end.offset);
+        self.ahead = if backward {
+            match self.trail.previous() {
+                Some(at) => self.neighbour(host, docs, &setup, at),
+                None => self.indexed_before(host, docs, &setup),
+            }
+        } else if end > self.at {
+            self.neighbour(host, docs, &setup, end)
+        } else {
+            None
+        };
+        if self.reverse.is_none()
+            && self.trail.previous().is_none()
+            && !paperpaw_sdk::native::work::should_yield()
         {
-            self.ahead = Some(Ahead {
-                from: self.at,
-                key,
-                page,
-            });
+            self.reverse = self.indexed_before(host, docs, &setup);
         }
+        self.prepare_neighbours(host, &setup);
+    }
+
+    /// The same check applies before and after the key. An approximate or
+    /// stale index entry must never skip text, even when it was prefetched.
+    pub(super) fn indexed_before(
+        &mut self,
+        host: &Host<'_>,
+        docs: &Documents,
+        setup: &Setup,
+    ) -> Option<Ahead> {
+        let storage = paperpaw_sdk::native::storage::DataStorage::new(host);
+        let at = self.counter.as_ref()?.predecessor(&storage, self.at)?;
+        let previous = self
+            .preview(at, self.key(setup))
+            .or_else(|| self.neighbour(host, docs, setup, at))?;
+        let page = &previous.page;
+        ((page.start.section, page.start.offset) == at
+            && (page.end.section, page.end.offset) == self.at)
+            .then_some(previous)
+    }
+
+    fn neighbour(
+        &self,
+        host: &Host<'_>,
+        docs: &Documents,
+        setup: &Setup,
+        requested: (u32, u32),
+    ) -> Option<Ahead> {
+        let (page, false) = self.lay_flagged(host, docs, setup, requested).ok()? else {
+            return None;
+        };
+        if page.is_past_end() {
+            return None;
+        }
+        // The last page reveals the next section. Use the usual document
+        // cache before reserving any space for pixels.
+        if page.end.section > page.start.section
+            && requested > self.at
+            && !paperpaw_sdk::native::work::should_yield()
+            && let Ok(book) =
+                HostDocument::new(host, docs, self.id, self.sections, self.whole_pages)
+        {
+            book.read_at(page.end).ok();
+        }
+        let chapter = if self.chapter.as_ref().is_some_and(|c| c.covers(requested)) {
+            None
+        } else {
+            native_chapter::find(host, docs, self.id, requested).ok()
+        };
+        Some(Ahead {
+            chapter,
+            ink: None,
+            from: self.at,
+            requested,
+            key: self.key(setup),
+            page,
+        })
+    }
+
+    /// The direction of travel gets first use of the spare memory.
+    /// Both directions share the same renderer and free-heap reserve.
+    pub(super) fn prepare_neighbours(&mut self, host: &Host<'_>, setup: &Setup) {
+        let mut neighbours = [self.ahead.take(), self.reverse.take()];
+        for preview in neighbours.iter_mut().flatten() {
+            if preview.ink.is_none() && preview.key == self.key(setup) {
+                preview.ink = self.prepare_ink(host, setup, &preview.page);
+            }
+        }
+        [self.ahead, self.reverse] = neighbours;
+    }
+
+    fn prepare_ink(&self, host: &Host<'_>, setup: &Setup, page: &Page) -> Option<Ink> {
+        use paperpaw_sdk::native::canvas::Mask;
+        if !page.images.is_empty() || paperpaw_sdk::native::work::should_yield() {
+            return None;
+        }
+        let area = self.area(setup)?;
+        let origin = (f32::from(area.x), f32::from(area.y));
+        let look = self
+            .settings
+            .look(host, setup.display.display_gray_levels())
+            .ok()?;
+        let (width, height, _) = setup.key().display;
+        let mask = Mask::prepare(host, width, height, |canvas, bottom| {
+            self.with_faces(host, setup, |faces| {
+                let mut ink =
+                    HostInk::new(faces.measure(), canvas, Color::BLACK, look).clipped(0, bottom);
+                draw_page(
+                    &mut ink,
+                    faces,
+                    page,
+                    origin,
+                    (None, crate::native_draw::Pictures::Drawn),
+                )?;
+                if faces.take_failed() {
+                    return Err(Error::Busy);
+                }
+                Ok(())
+            })
+        })?;
+        Some(Ink { mask, look })
     }
 
     /// The page's last word, where the layout broke it at the page's end, made
@@ -266,6 +374,38 @@ impl Open {
         drawn.and(released)
     }
 
+    fn ensure_page(
+        &mut self,
+        host: &Host<'_>,
+        docs: &Documents,
+        setup: &Setup,
+        faces: &Faces<&HostFonts<'_>>,
+        area: native_pages::Box,
+    ) -> Result<(), Error> {
+        // A turned screen or a changed reading setting (the host may draw before
+        // the plugin is told): the page is laid out again, its trail found anew.
+        let key = self.key(setup);
+        if self.page.is_some() && self.laid != Some(key) {
+            self.page = None;
+            self.forget_previews();
+            self.trail.clear();
+            self.layers.forget_pages();
+        }
+        if self.page.is_none() {
+            let page = self.lay_with(host, docs, faces, setup, self.at, area)?;
+            // Laid out only here: drawn in one pass, with the pictures it has
+            // ids for; the others are asked for after the draw (#438).
+            self.pictures = pictures::Pass::Whole;
+            self.missing = pictures::Missing::default();
+            self.missing.due = !page.images.is_empty();
+            self.page = Some(page);
+            self.verified = !faces.take_failed();
+            self.words = Vec::new();
+            self.laid = Some(key);
+        }
+        Ok(())
+    }
+
     pub(super) fn draw_with(
         &mut self,
         host: &Host<'_>,
@@ -278,27 +418,7 @@ impl Open {
             Faces::with_tables(fonts, setup.base(), setup.reading.spacing_factor(), tables)?
                 .word_spacing(setup.reading.word_factor())
                 .with_letters(setup.reading.letters);
-        // A turned screen or a changed reading setting (the host may draw before
-        // the plugin is told): the page is laid out again, its trail found anew.
-        let key = self.key(setup);
-        if self.page.is_some() && self.laid != Some(key) {
-            self.page = None;
-            self.ahead = None;
-            self.trail.clear();
-            self.layers.forget_pages();
-        }
-        if self.page.is_none() {
-            let page = self.lay_with(host, docs, &faces, setup, self.at, area)?;
-            // Laid out only here: drawn in one pass, with the pictures it has
-            // ids for; the others are asked for after the draw (#438).
-            self.pictures = pictures::Pass::Whole;
-            self.missing = pictures::Missing::default();
-            self.missing.due = !page.images.is_empty();
-            self.page = Some(page);
-            self.verified = !faces.take_failed();
-            self.words = Vec::new();
-            self.laid = Some(key);
-        }
+        self.ensure_page(host, docs, setup, &faces, area)?;
         if self.zoom.is_some() && self.draw_zoom(host, docs, frame)? {
             return Ok(());
         }
@@ -328,7 +448,6 @@ impl Open {
         let look = self
             .settings
             .look(host, setup.display.display_gray_levels())?;
-        let mut ink = HostInk::new(fonts, &canvas, Color::BLACK, look).clipped(band.0, band.1);
         let origin = (
             rect.x as f32 + f32::from(area.x),
             rect.y as f32 + f32::from(area.y),
@@ -346,13 +465,25 @@ impl Open {
         self.draw_behind(&canvas, gauge, (rect.x, rect.y)).ok();
         painted.behind(&mut CanvasPen(&canvas)).ok();
         let pictures = self.pictures.drawing(follow_up);
-        draw_page(
-            &mut ink,
-            &faces,
-            page,
-            origin,
-            (self.mark.clone(), pictures),
-        )?;
+        let painted_rows = self
+            .ink
+            .as_ref()
+            .filter(|ink| ink.look == look && self.mark.is_none() && rect.x == 0 && rect.y == 0)
+            .map_or(0, |ink| ink.mask.paint(&canvas));
+        if painted_rows <= band.1 {
+            self.ink = None;
+        }
+        if painted_rows < band.1 {
+            let mut ink = HostInk::new(fonts, &canvas, Color::BLACK, look)
+                .clipped(band.0.max(painted_rows), band.1);
+            draw_page(
+                &mut ink,
+                &faces,
+                page,
+                origin,
+                (self.mark.clone(), pictures),
+            )?;
+        }
         // What a plugin's page layer draws, over the text.
         let at = (rect.x + i32::from(full.x), rect.y + i32::from(full.y));
         self.draw_layer(&canvas, (fonts, &look), at);

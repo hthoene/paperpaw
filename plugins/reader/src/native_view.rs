@@ -111,6 +111,7 @@ struct Open {
     at: (u32, u32),
     /// The page on show, laid out at the first draw after it changed.
     page: Option<Page>,
+    ink: Option<Ink>,
     /// Only a layout whose font reads succeeded may advance the index.
     verified: bool,
     /// The words of `page` with their boxes (made with it): what a touch hits.
@@ -122,10 +123,9 @@ struct Open {
     /// What the page on show was laid out with: a change of the reading
     /// settings or of the screen lays it out again.
     laid: Option<LayoutKey>,
-    /// The page after the one on show, laid out in the quiet time after a
-    /// turn so that the next turn only takes it (`lay_ahead`): one more page
-    /// of heap while the reader is shown, let go of with the page on show.
+    /// One preview in the direction of travel and the text page just left.
     ahead: Option<Ahead>,
+    reverse: Option<Ahead>,
     trail: Trail,
     /// The book's path, for its saved place.
     path: String,
@@ -142,6 +142,8 @@ struct Open {
     saved_at: Option<u64>,
     /// The page on show is not the place saved.
     unsaved: bool,
+    /// The next preview should check the periodic save deadline.
+    save_pending: bool,
     /// The place saved could not be read when the book opened (Beta 3's
     /// `held`): it is not written over by the place read on.
     held: bool,
@@ -310,7 +312,13 @@ impl View {
         let (Ok(mut input), Ok(mut out)) = (buffer(256), buffer(4096)) else {
             return Err(fail(Error::NoMemory));
         };
-        let facts = match book_facts(host, docs, id, &found.path, (&mut input, &mut out)) {
+        let BookFacts {
+            sections,
+            title,
+            language,
+            script,
+            rtl,
+        } = match book_facts(host, docs, id, &found.path, (&mut input, &mut out)) {
             Ok(Some(facts)) => facts,
             Ok(None) => {
                 fail(Error::Invalid);
@@ -318,13 +326,6 @@ impl View {
             }
             Err(error) => return Err(fail(error)),
         };
-        let BookFacts {
-            sections,
-            title,
-            language,
-            script,
-            rtl,
-        } = facts;
         // The place the hand-over names, if the book has it; else the place
         // saved last time; else the start (a page number needs the page index:
         // `PORTING-7.md`).
@@ -335,7 +336,6 @@ impl View {
             (&mut input, &mut out),
         )
         .map_err(fail)?;
-        let marks = Self::load_marks(host, library, &found.path, conversion);
         // On the heap at once, apart from the screen: the many moves of an `Open` on
         // the stack are what the S3's frame limit counts (`open`, `wake`; #92).
         let mut open = paperpaw_ui_kit::mem::boxed(Open {
@@ -345,12 +345,14 @@ impl View {
             rtl,
             at,
             page: None,
+            ink: None,
             verified: false,
             words: Vec::new(),
             marking: Marking::new(),
-            marks,
+            marks: Self::load_marks(host, library, &found.path, conversion),
             laid: None,
             ahead: None,
+            reverse: None,
             trail: Trail::new(),
             root: root_code(root),
             unsaved: native_open::names_place(|k| found.get(k), sections),
@@ -360,6 +362,7 @@ impl View {
             progress,
             stored_ppm,
             saved_at: None,
+            save_pending: false,
             turned: false,
             pictures: pictures::Pass::Whole,
             missing: pictures::Missing::default(),
@@ -527,7 +530,7 @@ impl View {
         self.pause_aloud(host, (docs, None), true);
         if let Body::Open(open) = &mut self.body {
             open.page = None;
-            open.ahead = None;
+            open.forget_previews();
             open.laid = None;
             open.trail.clear();
             open.pictures = pictures::Pass::Whole;
@@ -667,6 +670,7 @@ impl View {
         open.marking.reset();
         open.marking.landed(Locator::new(place.0, place.1));
         open.name_way_back(host);
+        open.forget_previews();
         open.trail.clear();
         open.at = place;
         open.page = None;
@@ -814,7 +818,7 @@ impl View {
         }
         if let Body::Open(open) = &mut self.body {
             open.page = None;
-            open.ahead = None;
+            open.forget_previews();
             open.words = Vec::new();
         }
     }
@@ -1033,14 +1037,11 @@ impl Open {
         }
         // The page before a chapter's start is the last of the chapter before,
         // not the page jumped from (Beta 3's `show` kept no history over a jump).
+        self.forget_previews();
         self.trail.clear();
         self.at = to;
         self.page = None;
-        self.unsaved = true;
-        self.turned = true;
-        self.save(host, library, When::Turn);
-        self.announce(host, docs);
-        self.redraw_page(host, docs, RedrawMode::Partial)
+        self.after_turn(host, (docs, library))
     }
 
     /// Says that the place could not be saved (`key`, by the refusal); after the screen closed the
@@ -1223,7 +1224,12 @@ impl Open {
     ) -> Result<(), Error> {
         self.unsaved = true;
         self.turned = true;
-        self.save(host, library, When::Turn);
+        // A second turn before the preview ran, or no work service:
+        // still respect the periodic checkpoint while keys keep coming.
+        if self.save_pending {
+            self.save(host, library, When::Turn);
+        }
+        self.save_pending = true;
         self.announce(host, docs);
         self.redraw_page(host, docs, RedrawMode::Partial)
     }
@@ -1288,22 +1294,11 @@ impl Open {
         }
     }
 
-    /// Takes `page`, laid out with `key`, as the page on show. The words (and
-    /// with them the marks, the plugins' marks and what can be chosen) are those
-    /// of the page before: they are let go of here and made again at the draw,
-    /// so a page never shows or saves a mark by another page's words (#265).
-    fn put_page(&mut self, page: Page, key: LayoutKey) {
-        self.page = Some(page);
-        self.verified = false;
-        self.missing = pictures::Missing::default();
-        self.laid = Some(key);
-        self.words = Vec::new();
-    }
-
     /// Goes to the page that starts at `to` (a followed link, or the way back).
     fn jump(&mut self, host: &Host<'_>, to: (u32, u32)) {
         self.at = to;
         self.page = None;
+        self.forget_previews();
         self.trail.clear();
         self.marking.reset();
         self.marking.landed(Locator::new(to.0, to.1));
@@ -1337,15 +1332,14 @@ impl Open {
         // Laid out in the quiet time after the turn before, if still what a
         // layout now would make (the same page start, settings and rules).
         let key = self.key(&setup);
-        let ahead = self.ahead.take().filter(|ahead| {
-            ahead.from == self.at
-                && ahead.key == key
-                && (ahead.page.start.section, ahead.page.start.offset) == end
-        });
-        let laid = match ahead {
-            Some(ahead) => Ok((ahead.page, false)),
-            None => self.lay_flagged(host, docs, &setup, end),
-        };
+        if let Some(ahead) = self.preview(end, key) {
+            let moved = self.next()?;
+            if moved {
+                self.show_preview(ahead);
+            }
+            return Ok(moved);
+        }
+        let laid = self.lay_flagged(host, docs, &setup, end);
         let verified = matches!(laid, Ok((_, false)));
         match onto(laid.map(|(page, _)| page)) {
             Onto::Stay => {
@@ -1378,14 +1372,12 @@ impl Open {
             return Ok(false);
         }
         self.trail.push(self.at)?;
-        self.at = end;
-        self.page = None;
+        self.move_to(end);
         Ok(true)
     }
 
     /// The page before the one on show; whether there is one.
     fn previous(&mut self, host: &Host<'_>, docs: &Documents) -> Result<bool, Error> {
-        self.ahead = None;
         let before = match self.trail.pop() {
             Some(start) => Some(start),
             None => {
@@ -1397,21 +1389,9 @@ impl Open {
                 let setup = self.settings.setup(host)?;
                 let at = self.at;
                 self.ensure_counter(host, &setup);
-                let storage = paperpaw_sdk::native::storage::DataStorage::new(host);
-                // A stale or approximate index must never skip text. Keep the
-                // page used to validate the boundary so drawing needs no replay.
-                if let Some(start) = self
-                    .counter
-                    .as_ref()
-                    .and_then(|c| c.predecessor(&storage, at))
-                    && let Ok((page, false)) = self.lay_flagged(host, docs, &setup, start)
-                    && !page.is_past_end()
-                    && (page.start.section, page.start.offset) == start
-                    && (page.end.section, page.end.offset) == at
-                {
-                    self.at = start;
-                    self.put_page(page, self.key(&setup));
-                    self.verified = true;
+                if let Some(previous) = self.indexed_before(host, docs, &setup) {
+                    self.move_to(previous.requested);
+                    self.show_preview(previous);
                     return Ok(true);
                 }
                 native_pages::page_before(from, at, BACK_LIMIT, |start| {
@@ -1422,8 +1402,15 @@ impl Open {
         };
         match before {
             Some(start) => {
-                self.at = start;
-                self.page = None;
+                let preview = self
+                    .settings
+                    .setup(host)
+                    .ok()
+                    .and_then(|setup| self.preview(start, self.key(&setup)));
+                self.move_to(start);
+                if let Some(preview) = preview {
+                    self.show_preview(preview);
+                }
                 Ok(true)
             }
             None => Ok(false),
@@ -1444,6 +1431,7 @@ mod menu_bar;
 mod notes;
 mod pictures;
 mod preparing;
+mod preview;
 pub(crate) use preparing::failed_message;
 mod ribbon;
 mod script_hint;
@@ -1459,12 +1447,29 @@ mod r3;
 mod status;
 mod zoom;
 
-/// The page after the one starting at `from`, laid out with `key` in advance.
+/// A neighbouring page reached from `from` under the same layout rules.
 #[derive(Debug)]
 struct Ahead {
     from: (u32, u32),
+    requested: (u32, u32),
     key: LayoutKey,
     page: Page,
+    chapter: Option<Chapter>,
+    ink: Option<Ink>,
+}
+
+#[derive(Debug)]
+struct Ink {
+    mask: paperpaw_sdk::native::canvas::Mask,
+    look: crate::native_look::Look,
+}
+
+impl Ahead {
+    // At a chapter boundary the request can be (section, 0) while
+    // the first visible block starts after the section header.
+    fn matches(&self, from: (u32, u32), requested: (u32, u32), key: LayoutKey) -> bool {
+        self.from == from && self.requested == requested && self.key == key
+    }
 }
 
 /// What a forward turn finds after the page on show.

@@ -174,3 +174,10 @@ pub use clip::ClipGuard;
 #[path = "canvas_describe.rs"]
 mod describe;
 pub use describe::{PartFlags, PartRole};
+
+#[path = "canvas_mask.rs"]
+mod mask;
+pub use mask::Mask;
+#[cfg(feature = "kernel")]
+#[doc(hidden)]
+pub use mask::{MaskHost, install as install_mask_host};

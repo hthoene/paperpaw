@@ -31,6 +31,9 @@ pub const POWER_OFF_AFTER: Setting<paperpaw_sdk::setting::Text> =
 pub const RESPONSE_NORMAL: &str = "x4.button-response.normal";
 pub const RESPONSE_FASTER: &str = "x4.button-response.faster";
 pub const RESPONSE_SAVING: &str = "x4.button-response.saving";
+/// Use the balanced SSD1677 drive for partial page turns.
+#[cfg(feature = "x4")]
+pub const FAST_TURNS: Setting<bool> = Setting::new("x4.fast-turns");
 /// How the X4 shows fast changes (menus, a focus moved): the panel's own
 /// waveform, or a quicker one with more or less ghosting (see `firmware`).
 #[cfg(feature = "x4")]
@@ -175,7 +178,14 @@ static SLEEP_SETTINGS: [SettingSpec; 1] = [SettingSpec::choice(
 
 /// How fast changes are shown.
 #[cfg(feature = "x4")]
-static FAST_SETTINGS: [SettingSpec; 5] = [
+static FAST_SETTINGS: [SettingSpec; 6] = [
+    SettingSpec::switch(
+        FAST_TURNS.static_str(),
+        "x4.fast-turns",
+        true,
+        groups::DISPLAY,
+    )
+    .description("x4.fast-turns.help"),
     SettingSpec::choice(
         FAST_REFRESH.static_str(),
         "x4.fast-refresh",

@@ -16,6 +16,27 @@ pub(super) fn quiet_key(key: &str) -> bool {
 }
 
 impl NativeReader {
+    /// The place is to be written after the quiet time: declared at every
+    /// turn, which replaces the work and starts the time again. Where the host
+    /// has no work, the place is written at sleep, stop and close.
+    pub(super) fn start_quiet(&mut self, host: &Host<'_>) {
+        self.declare_work(host, (QUIET_KEY, WORK_DUE), QUIET_MS);
+        self.start_preview(host);
+        // Keep the decoder and card available for the adjacent page during
+        // a burst of turns. Replace only the reader's pending count.
+        if self.screens.top(SCREEN).is_some_and(|view| view.counting()) {
+            self.declare_work(
+                host,
+                (native_index::WORK_KEY, WORK_DUE),
+                QUIET_MS + native_index::DELAY_SMALL_MS,
+            );
+        }
+    }
+
+    pub(super) fn start_preview(&mut self, host: &Host<'_>) {
+        self.declare_work(host, (KEY, WORK_DUE), AFTER_MS);
+    }
+
     /// The quiet time of the work `key` has come: the next page is laid out,
     /// or a step of the count of the pages is made.
     pub(super) fn quiet_step(&mut self, host: &Host<'_>, key: &str) {
@@ -57,7 +78,7 @@ impl NativeReader {
             return;
         }
         if let (Some(view), Some(docs)) = (self.screens.top(SCREEN), &self.docs) {
-            view.lay_ahead(host, docs);
+            view.lay_ahead(host, docs, self.library.as_ref());
         }
     }
 

@@ -994,6 +994,14 @@ input arrives. On `DocumentError::NotReady` leave the index untouched and
 retry the same start later. Hosts without a shared input hint return
 `false`. Keep each callback bounded even on those hosts.
 
+A linked reader can use `native::canvas::Mask::prepare` during idle
+work to cache black text on a white one-bit background. Use the same
+layout, origin, faces and contrast at paint time. The callback receives
+an exclusive bottom row. Draw the background and highlights live, then
+call `Mask::paint` and draw any remaining rows normally. The mask is
+optional. Separately loaded plugins get `None`, and an incompatible
+canvas returns zero rows. Never cache picture handles or overlays in it.
+
 For a compressed image, `zip::EntryReader::peek` returns the next
 chunk without consuming it. Inspect the header before choosing a decoder.
 Continue with the same reader and read to EOF to verify the checksum.

@@ -930,18 +930,6 @@ impl NativeReader {
         }
     }
 
-    /// The place is to be written after the quiet time: declared at every
-    /// turn, which replaces the work and starts the time again. Where the host
-    /// has no work, the place is written at sleep, stop and close.
-    fn start_quiet(&mut self, host: &Host<'_>) {
-        self.declare_work(host, (QUIET_KEY, WORK_DUE), QUIET_MS);
-        self.start_preview(host);
-    }
-
-    fn start_preview(&mut self, host: &Host<'_>) {
-        self.declare_work(host, (ahead::KEY, WORK_DUE), ahead::AFTER_MS);
-    }
-
     /// Declares the work `(key, token)` to be due after `after` milliseconds.
     fn declare_work(&mut self, host: &Host<'_>, (key, token): (&str, u32), after: u32) {
         self.open_work(host);
@@ -1447,14 +1435,12 @@ impl Plugin for NativeReader {
         let (handled, turned, note, recount) = match (self.screens.top(token), &self.docs, &self.ui)
         {
             (Some(view), Some(docs), Some(ui)) => {
-                view.forget_status();
                 let handled = view.input(host, (docs, self.library.as_ref(), ui), &input)?;
-                (
-                    handled,
-                    view.take_turned(),
-                    view.take_note(),
-                    view.take_recount(),
-                )
+                let turned = view.take_turned();
+                if !turned {
+                    view.forget_status();
+                }
+                (handled, turned, view.take_note(), view.take_recount())
             }
             _ => return Ok(Handled::No),
         };

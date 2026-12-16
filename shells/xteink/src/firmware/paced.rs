@@ -34,10 +34,15 @@ pub(super) struct InFlight {
 }
 
 impl Firmware {
-    /// Whether `area` in `mode` goes as a paced frame: the screen runs at
-    /// a pace, the refresh is no cleaning one, nothing else is asked.
+    /// Keep processing timers during paced updates and reader cleanups.
+    /// The controller still drives both planes for a cleaning refresh.
     pub(super) fn paced(&self, mode: RefreshMode) -> bool {
-        self.state.pace.is_some() && !mode.cleans() && !self.state.gray_shown
+        let reading_clean = cfg!(feature = "x4")
+            && mode == RefreshMode::Full
+            && !self.state.after_gray
+            && !self.state.frame_stale
+            && self.reading();
+        (reading_clean || (self.state.pace.is_some() && !mode.cleans())) && !self.state.gray_shown
     }
 
     /// Shows `area` in `mode` without waiting for the panel: at once if it
@@ -52,10 +57,12 @@ impl Firmware {
     /// for it. After a frame whose memories could not be made the same,
     /// the panel is driven whole once.
     fn start_frame(&mut self, area: Rect, mode: RefreshMode) {
+        // The idle deadline belongs to the previous frame.
+        self.state.panel_idle_at = None;
         power::mark(power::at::SHOWING);
-        let stale = core::mem::take(&mut self.state.frame_stale);
-        let refresh = if stale { Refresh::Half } else { Refresh::Fast };
-        let planes = if stale { Planes::BOTH } else { Planes::NEW };
+        let clean = core::mem::take(&mut self.state.frame_stale) || mode.cleans();
+        let refresh = if clean { Refresh::Half } else { Refresh::Fast };
+        let planes = if clean { Planes::BOTH } else { Planes::NEW };
         let started = now();
         // A driver that keeps the frame needs nothing sent again.
         let send_again = !self.panel.keeps_frame();

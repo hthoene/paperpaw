@@ -1,3 +1,4 @@
+mod mono;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
@@ -83,10 +84,11 @@ trait Cache {
     fn set_capacity(&mut self, capacity: usize);
     fn trim(&mut self, keep: usize);
     fn clear(&mut self);
+    fn stamp(&mut self, style: &crate::TextStyle<'_>, ch: char, ink: u16) -> Option<&mono::Stamp>;
 }
 
 /// The revision of [`Cache`] that this code has.
-const CACHE_REVISION: u16 = 1;
+const CACHE_REVISION: u16 = 2;
 
 /// A size-bounded cache of glyphs rasterized at runtime or read from packs
 /// on a card: a handle, made by the firmware.
@@ -139,6 +141,40 @@ impl GlyphCache {
     /// Lets every glyph go, and the memory that held them.
     pub fn clear(&mut self) {
         self.0.clear();
+    }
+
+    /// Which of the sixteen levels put ink on the current one-bit frame.
+    pub(crate) fn mono_ink(
+        &self,
+        style: &crate::TextStyle<'_>,
+        canvas: &paperpaw_graphics::Canvas<'_>,
+    ) -> Option<u16> {
+        if style.bolder != 0
+            || !matches!(style.font, Font::Bitmap(_))
+            || self.0.revision() < 2
+            || canvas.picture_levels() != Some(2)
+            || canvas.is_blind()
+        {
+            return None;
+        }
+        let least = canvas.mono_coverage().max(1);
+        Some(
+            style
+                .curve
+                .alphas()
+                .iter()
+                .enumerate()
+                .fold(0, |mask, (i, &a)| mask | (u16::from(a >= least) << i)),
+        )
+    }
+
+    pub(crate) fn stamp(
+        &mut self,
+        style: &crate::TextStyle<'_>,
+        ch: char,
+        ink: u16,
+    ) -> Option<&mono::Stamp> {
+        self.0.stamp(style, ch, ink)
     }
 
     /// The glyph for `ch`. `font_index` identifies `font` within the
@@ -208,6 +244,7 @@ fn read_deflated(
 #[derive(Debug)]
 struct Lru {
     entries: Vec<Entry>,
+    stamps: Vec<Option<mono::Stamp>>,
     /// Anchors of keys of packs read a glyph at a time and of outlines,
     /// at most [`ANCHORED`]: none until a mark is drawn by them.
     anchored: Vec<Anchored>,
@@ -328,7 +365,12 @@ impl Cache for Lru {
         self.entries.shrink_to_fit();
     }
 
+    fn stamp(&mut self, style: &crate::TextStyle<'_>, ch: char, ink: u16) -> Option<&mono::Stamp> {
+        self.stamp_for(style, ch, ink)
+    }
+
     fn clear(&mut self) {
+        self.drop_stamps();
         #[cfg(feature = "kernel")]
         self.let_large_go();
         self.entries = Vec::new();
@@ -342,6 +384,7 @@ impl Lru {
     fn new(capacity: usize) -> Self {
         Self {
             entries: Vec::new(),
+            stamps: Vec::new(),
             anchored: Vec::new(),
             bytes: 0,
             capacity,
@@ -457,6 +500,9 @@ impl Lru {
     /// Lets the least recently used go until at most `keep` bytes are
     /// held.
     fn shrink_to(&mut self, keep: usize) {
+        if self.bytes > keep {
+            self.drop_stamps();
+        }
         while self.bytes > keep && !self.entries.is_empty() {
             let clock = self.clock;
             let oldest = self

@@ -9,6 +9,8 @@ use crate::round::{self, corner_inset};
 
 #[path = "canvas/bounded.rs"]
 mod bounded;
+#[path = "canvas/mono.rs"]
+mod mono;
 
 /// A drawing surface clipped to a region of a [`Framebuffer`].
 ///
@@ -1037,6 +1039,40 @@ fn signed(area: Rect) -> (i32, i32, u32, u32) {
 mod tests {
     use super::*;
     use paperpaw_platform::PixelFormat;
+
+    #[test]
+    fn prepared_ink_leaves_the_background_and_the_rest_of_the_band_intact() {
+        let mut layer = Framebuffer::banded(32, 24, 13, PixelFormat::Mono1).unwrap();
+        let text = Rect::new(5, 5, 19, 8);
+        layer.canvas().fill(text, Color::BLACK);
+        for inverted in [false, true] {
+            let paint = |cached| {
+                let mut dst = Framebuffer::banded(32, 24, 12, PixelFormat::Mono1).unwrap();
+                dst.set_inverted(inverted);
+                dst.set_top(8);
+                dst.canvas().clear(Color::WHITE);
+                dst.canvas().fill(Rect::new(2, 9, 8, 8), Color::BLACK);
+                let mut surface = dst.canvas();
+                let mut canvas = surface.clipped(Rect::new(0, 10, 32, 8));
+                if cached {
+                    assert!(canvas.overlay_ink(&layer));
+                } else {
+                    canvas.fill(text, Color::BLACK);
+                }
+                dst.into_data()
+            };
+            assert_eq!(paint(true), paint(false));
+        }
+        let mut dst = Framebuffer::new(32, 24, PixelFormat::Mono1).unwrap();
+        assert!(
+            !dst.canvas()
+                .clipped(Rect::new(1, 0, 30, 24))
+                .overlay_ink(&layer)
+        );
+        dst.set_mono_coverage(layer.mono_coverage().wrapping_add(1));
+        assert!(!dst.canvas().overlay_ink(&layer));
+        assert!(dst.view().data.iter().all(|&b| b == 255));
+    }
 
     /// A ring drawn by its stretches of each row comes out as drawn over
     /// its whole box, pixel by pixel: rings thick, thin and partial, a

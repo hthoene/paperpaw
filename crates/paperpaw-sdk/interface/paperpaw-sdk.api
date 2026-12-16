@@ -868,6 +868,10 @@ pub fn paperpaw_sdk::native::canvas::ClipGuard<'_, '_>::drop(&mut self)
 impl<'cb> core::ops::deref::Deref for paperpaw_sdk::native::canvas::ClipGuard<'_, 'cb>
 pub type paperpaw_sdk::native::canvas::ClipGuard<'_, 'cb>::Target = paperpaw_sdk::native::canvas::Canvas<'cb>
 pub fn paperpaw_sdk::native::canvas::ClipGuard<'_, 'cb>::deref(&self) -> &Self::Target
+pub struct paperpaw_sdk::native::canvas::Mask(_)
+impl paperpaw_sdk::native::canvas::Mask
+pub fn paperpaw_sdk::native::canvas::Mask::paint(&self, &paperpaw_sdk::native::canvas::Canvas<'_>) -> i32
+pub fn paperpaw_sdk::native::canvas::Mask::prepare(&paperpaw_sdk::native::Host<'_>, u16, u16, impl core::ops::function::FnMut(&paperpaw_sdk::native::canvas::Canvas<'_>, i32) -> core::result::Result<(), paperpaw_sdk::native::Error>) -> core::option::Option<Self>
 pub struct paperpaw_sdk::native::canvas::PartFlags(_)
 impl paperpaw_sdk::native::canvas::PartFlags
 pub const paperpaw_sdk::native::canvas::PartFlags::DISABLED: Self

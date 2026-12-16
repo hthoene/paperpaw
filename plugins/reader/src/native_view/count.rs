@@ -96,6 +96,7 @@ impl Open {
         let began = clock::micros(host).ok();
         let mut more = |laid| pace.goes_on(laid, began, clock::micros(host).ok());
         let key = self.key(&setup);
+        let mut restore_ink = false;
         let step = counter.step(&storage, &mut more, &mut |at: Locator| {
             let shown = self
                 .page
@@ -104,7 +105,7 @@ impl Open {
             let prepared = self
                 .ahead
                 .as_ref()
-                .filter(|a| a.from == self.at && a.key == key && a.page.start == at);
+                .filter(|a| a.matches(self.at, (at.section, at.offset), key));
             if let Some(page) = shown.or_else(|| prepared.map(|a| &a.page)) {
                 return Ok(Laid {
                     start: page.start,
@@ -113,18 +114,22 @@ impl Open {
                     unreliable: false,
                 });
             }
-            // A cold section can need a full DEFLATE window. On a
-            // small reader release the speculative page before asking.
+            // Return the optional pixels before asking for a DEFLATE
+            // window. Retain the layouts for a turn in either direction.
             if at.offset == 0
                 && at.section != self.at.0
                 && matches!(pace, native_index::Pace::Pages(_))
             {
-                self.ahead = None;
+                for preview in [&mut self.ahead, &mut self.reverse].into_iter().flatten() {
+                    restore_ink |= preview.ink.take().is_some();
+                }
             }
             self.measure(host, docs, &setup, at)
         });
         if counter.retrying() {
-            self.ahead = None;
+            self.forget_previews();
+        } else if restore_ink {
+            self.prepare_neighbours(host, &setup);
         }
         self.counter = Some(counter);
         match step {
@@ -233,8 +238,16 @@ impl View {
     }
 
     /// The page after the one on show is laid out for the next turn.
-    pub fn lay_ahead(&mut self, host: &Host<'_>, docs: &Documents) {
+    pub fn lay_ahead(
+        &mut self,
+        host: &Host<'_>,
+        docs: &Documents,
+        library: Option<&super::Library>,
+    ) {
         if let Body::Open(open) = &mut self.body {
+            if core::mem::take(&mut open.save_pending) {
+                open.save(host, library, super::When::Turn);
+            }
             open.lay_ahead(host, docs);
         }
     }

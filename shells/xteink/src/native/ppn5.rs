@@ -534,6 +534,8 @@ mod x4 {
         kernel: &mut paperpaw_core::Kernel,
         table: &crate::native::DeviceTable,
     ) -> bool {
+        #[cfg(feature = "x4")]
+        shell::Context::<X4Services>::enable_masks();
         fn linked_report(_: &X4Services, plugin: &str, tag: u32, status: i32) {
             warn!("native: linked: {plugin}: call {tag} ended with {status}");
         }
