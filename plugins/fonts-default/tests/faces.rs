@@ -353,7 +353,7 @@ fn the_icon_font_holds_every_icon_plugins_ask_for() {
 /// size, with the same characters as the scalable fonts.
 #[cfg(feature = "packs")]
 #[test]
-fn packs_hold_the_latin_set_at_every_size() {
+fn packs_hold_their_text_characters_at_every_size() {
     use paperpaw_plugin_fonts_default::DEFAULT_FONT_PACKS;
 
     let contributions = added_by(&DEFAULT_FONT_PACKS);
@@ -376,7 +376,7 @@ fn packs_hold_the_latin_set_at_every_size() {
                 "{id}"
             );
         }
-        if *id == paperpaw_sdk::builtin::fonts::UI {
+        if *id == SOURCE_SANS {
             let large: Vec<f32> = pack.sizes().filter(|s| !text_sizes.contains(s)).collect();
             assert!(large.iter().any(|&s| s > 150.0), "{large:?}");
             for size in large {
@@ -401,6 +401,16 @@ fn packs_hold_the_latin_set_at_every_size() {
                 .filter(|&c| pack.glyph(face.shown(c), size) == question)
                 .collect();
             assert!(missing.is_empty(), "{id} at {size} lacks {missing:?}");
+            if *id == SOURCE_SANS {
+                // A correct UTF-8 label can still draw as question marks.
+                let glyph = |ch| pack.glyph(ch, size);
+                for ch in ('А'..='я').chain(['Ё', 'ё']) {
+                    assert_ne!(glyph(ch), question, "{ch} at {size}");
+                    assert!(glyph(ch).ink_box().is_some(), "{ch} at {size} has no ink");
+                }
+                assert_ne!(glyph('Ё'), glyph('Е'));
+                assert_ne!(glyph('ё'), glyph('е'));
+            }
         }
     }
     let Font::Bitmap(icons) = &font(&contributions, &ICONS).font else {

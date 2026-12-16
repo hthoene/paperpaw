@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use paperpaw_text::charset::{chars, named};
+
 /// Pixel sizes for packs; covers UI and reading text on ~220 dpi screens.
 const DEFAULT_SIZES: &str = "20,24,28,32,36,40,48";
 
@@ -25,7 +27,7 @@ const FONTS: &[(&str, &str, f32)] = &[
     ("literata-italic", "fonts/Literata-Italic.ttf", 400.0),
     ("literata-bold-italic", "fonts/Literata-Italic.ttf", 700.0),
     // The UI font's weight is `UI_WEIGHT` in the plugin.
-    // Source Sans 3 changed (one weight, Latin only, rasterised): a
+    // Source Sans 3 changed (one weight, a subset, rasterised): a
     // Modified Version under its licence, which reserves the name
     // "Source", so the pack is PaperPaw Sans.
     ("paperpaw-sans", "fonts/SourceSans3.ttf", 430.0),
@@ -94,12 +96,10 @@ fn main() {
         let data = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
         let font = paperpaw_text::OutlineFont::new(data, &[("wght", weight)])
             .unwrap_or_else(|e| panic!("{path}: {e}"));
-        // Latin, and the ligatures where the font has them.
-        let charset = paperpaw_text::charset::chars;
-        let ligatures = charset(paperpaw_text::charset::named("ligatures").unwrap_or(&[]))
-            .filter(|ch| font.has_char(*ch));
-        let chars = charset(paperpaw_text::charset::named("latin").unwrap_or(&[])).chain(ligatures);
+        let ligatures = chars(named("ligatures").unwrap_or(&[])).filter(|ch| font.has_char(*ch));
+        let text = chars(named("latin").unwrap_or(&[])).chain(ligatures);
         let pack = if name == UI {
+            let chars = text.chain(chars(named("cyrillic").unwrap_or(&[])));
             let pack = with_display(&font, &sizes, chars.clone(), hinting, true);
             // Packed: well under what the plain one takes (and, each glyph read
             // back as it was made, a pack that is not is not written).
@@ -107,7 +107,7 @@ fn main() {
             assert!(pack.len() * 10 < plain.len() * 7, "{name}: not packed");
             pack
         } else {
-            paperpaw_text::build_pack_hinted(&font, &sizes, chars, hinting)
+            paperpaw_text::build_pack_hinted(&font, &sizes, text, hinting)
         };
         write(&out.join(format!("{name}.ppfp")), &deflated(&pack));
     }
@@ -159,12 +159,9 @@ fn with_display(
 
 /// `pack` with the bitmaps of its cold glyphs deflated in blocks of 4 KiB, read
 /// back a block at a time by the kernel's glyph cache
-/// (`paperpaw_text::deflate_bitmaps`), #428. Cold: the large sizes (a clock's
-/// digits, drawn once a minute) and the characters few texts use; the letters
-/// of Latin-1, the usual punctuation and the ligatures are what text is drawn
-/// with, and stay in place, as quick and as free of memory as they were. The
-/// icons stay in place too: a screen draws many of them, and the cache would
-/// keep them all.
+/// (`paperpaw_text::deflate_bitmaps`), #428. Keep common text and icons
+/// directly readable from flash. Large clock digits and rare characters
+/// can afford a cache miss.
 fn deflated(pack: &[u8]) -> Vec<u8> {
     let block = |bytes: &[u8]| {
         let mut compress = flate2::Compress::new(flate2::Compression::best(), false);
@@ -180,14 +177,16 @@ fn deflated(pack: &[u8]) -> Vec<u8> {
         );
         out
     };
-    let cold = |ch: char, size: f32| {
-        size > LARGEST_TEXT
-            || !matches!(
+    let cyrillic = named("cyrillic").unwrap_or(&[]);
+    let common = |ch: char| {
+        cyrillic.iter().any(|range| range.contains(&ch))
+            || matches!(
                 u32::from(ch),
                 0x20..=0x7e | 0xa0..=0xff | 0x2010..=0x2027 | 0xfb00..=0xfb06
                     | 0x20ac | 0x2122 | 0x2030 | 0xfffd
             )
     };
+    let cold = |ch, size| size > LARGEST_TEXT || !common(ch);
     paperpaw_text::deflate_bitmaps(pack, &block, &cold)
         .unwrap_or_else(|| panic!("a pack as the builder lays it out"))
 }
