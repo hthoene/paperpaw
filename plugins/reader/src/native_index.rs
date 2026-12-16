@@ -404,6 +404,17 @@ impl Counter {
         self.search(storage, Locator::new(at.0, at.1))
     }
 
+    /// Candidate for Back. The index knows that the start of a section
+    /// and its first visible block are on the same page. The caller checks
+    /// that laying out the candidate actually ends at the current position.
+    pub fn predecessor(&self, storage: &dyn Storage, at: (u32, u32)) -> Option<(u32, u32)> {
+        let (page, true) = self.locate(storage, at)? else {
+            return None;
+        };
+        let previous = self.start(storage, page.checked_sub(1)?)?;
+        (previous < at).then_some(previous)
+    }
+
     /// Where page `page` starts: from the entries kept, else read by itself.
     fn entry(&self, storage: &dyn Storage, page: u32) -> Option<Locator> {
         let kept = self.window.borrow().get(page);
@@ -550,29 +561,25 @@ impl Counter {
         if self.index.is_complete() {
             return Step::Done;
         }
-        let Some(mut next) = self.resume(storage, lay) else {
-            self.stopped = true;
-            return Step::Stopped;
+        let mut checked = |at| {
+            let page = lay(at)?;
+            if page.unreliable {
+                return Err(Error::Busy);
+            }
+            Ok(page)
+        };
+        let mut next = match self.resume(storage, &mut checked) {
+            Ok(at) => at,
+            Err(error) => return self.failed(error),
         };
         let mut starts = [Locator::START; PAGES_PER_STEP];
         let (mut n, mut laid) = (0, 0);
         let mut done = false;
         loop {
-            let Ok(page) = lay(next) else {
-                self.stopped = true;
-                return Step::Stopped;
+            let page = match checked(next) {
+                Ok(page) => page,
+                Err(error) => return self.failed(error),
             };
-            if page.unreliable {
-                // The pages not yet added are not kept; they are laid out
-                // again at the next step, for a few steps; then the card is
-                // out.
-                self.failures += 1;
-                if self.failures >= RETRIES {
-                    self.stopped = true;
-                    return Step::Stopped;
-                }
-                return Step::More;
-            }
             if page.past_end {
                 done = true;
                 break;
@@ -616,19 +623,46 @@ impl Counter {
         Step::More
     }
 
+    /// Retry the same committed prefix on a later callback, after the
+    /// reader can release its preview. Never spin on a damaged document.
+    fn failed(&mut self, error: Error) -> Step {
+        // An input interruption is neither a failed book nor a failed
+        // font. The current callback returns without publishing its page.
+        if error == Error::Busy && paperpaw_sdk::native::work::should_yield() {
+            return Step::More;
+        }
+        self.failures += 1;
+        if matches!(error, Error::NoMemory | Error::Busy) && self.failures < RETRIES {
+            Step::More
+        } else {
+            self.stopped = true;
+            Step::Stopped
+        }
+    }
+
+    pub fn retrying(&self) -> bool {
+        !self.stopped && self.failures != 0
+    }
+
     /// Where the count goes on: after the last page of the file.
     fn resume(
         &self,
         storage: &dyn Storage,
         lay: &mut dyn FnMut(Locator) -> Result<Laid, Error>,
-    ) -> Option<Locator> {
+    ) -> Result<Locator, Error> {
         if let Some(next) = self.next {
-            return Some(next);
+            return Ok(next);
         }
         match self.index.last(storage) {
-            Some(last) => lay(last).ok().map(|page| page.end),
-            None if self.index.pages() == 0 => Some(Locator::START),
-            None => None,
+            Some(last) => {
+                let page = lay(last)?;
+                if page.past_end || page.start != last || page.end <= last {
+                    return Err(Error::Invalid);
+                }
+                Ok(page.end)
+            }
+            None if self.index.pages() == 0 => Ok(Locator::START),
+            None => Err(Error::Io),
         }
     }
 }
@@ -742,6 +776,10 @@ mod tests {
         assert_eq!(counter.locate(&storage, (1, 5)), Some((3, false)));
         assert_eq!(counter.locate(&storage, (1, 13)), Some((4, true)));
         assert_eq!(counter.page_at(&storage, (2, 0)), Some((7, 9)));
+        assert_eq!(counter.predecessor(&storage, (0, 0)), None);
+        assert_eq!(counter.predecessor(&storage, (1, 0)), Some((0, 23)));
+        assert_eq!(counter.predecessor(&storage, (2, 0)), Some((1, 23)));
+        assert_eq!(counter.predecessor(&storage, (1, 5)), None);
         // Past the last page of the book: still on the last page.
         assert_eq!(counter.locate(&storage, (3, 0)), Some((8, false)));
     }
@@ -836,7 +874,7 @@ mod tests {
         let mut counter = Counter::open(&storage, String::from("pages-z.bin")).unwrap();
         let mut lay = |at: Locator| {
             if at.offset >= 30 {
-                Err(Error::NoMemory)
+                Err(Error::Invalid)
             } else {
                 book(100)(at)
             }
@@ -847,6 +885,27 @@ mod tests {
         );
         assert!(!counter.counting());
         assert_eq!(counter.pages(), None);
+    }
+
+    #[test]
+    fn transient_failure_on_resume_keeps_the_exact_prefix() {
+        let storage = MemoryStorage::new();
+        let name = String::from("pages-retry.bin");
+        let mut first = Counter::open(&storage, name.clone()).unwrap();
+        assert_eq!(first.step(&storage, &mut upto(3), &mut book(6)), Step::More);
+        let mut again = Counter::open(&storage, name).unwrap();
+        assert_eq!(
+            again.step(&storage, &mut upto(8), &mut |_| Err(Error::NoMemory)),
+            Step::More
+        );
+        assert!(again.retrying());
+        assert_eq!(again.counted(), (3, false));
+        assert_eq!(again.predecessor(&storage, (0, 20)), None);
+        assert_eq!(again.step(&storage, &mut upto(8), &mut book(6)), Step::Done);
+        assert_eq!(again.counted(), (6, true));
+        assert_eq!(again.predecessor(&storage, (0, 50)), Some((0, 40)));
+        assert_eq!(again.predecessor(&storage, (0, 51)), None);
+        assert_eq!(again.predecessor(&storage, (0, 0)), None);
     }
 
     #[test]

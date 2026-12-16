@@ -176,6 +176,7 @@ impl Sampler {
         let queue = &mut self.queue;
         let mut push = |change: Change| {
             queue.push(change);
+            paperpaw_sdk::native::work::input_waiting(true);
         };
         self.debouncer.update(reading, now, &mut |name, down, at| {
             push(Change::Button(name, down, at));
@@ -418,7 +419,10 @@ pub fn waiting() -> bool {
 pub fn next() -> Option<Change> {
     critical_section::with(|cs| {
         let mut sampler = SAMPLER.borrow_ref_mut(cs);
-        sampler.as_mut()?.queue.pop()
+        let queue = &mut sampler.as_mut()?.queue;
+        let change = queue.pop();
+        paperpaw_sdk::native::work::input_waiting(!queue.is_empty());
+        change
     })
 }
 
@@ -594,6 +598,7 @@ pub fn forget_presses() -> bool {
                 Change::Button(paperpaw_platform::buttons::POWER, true, _)
             );
         }
+        paperpaw_sdk::native::work::input_waiting(false);
         sampler.debouncer = Debouncer::new();
         sampler.power_armed = false;
         power

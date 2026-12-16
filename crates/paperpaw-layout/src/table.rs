@@ -58,10 +58,11 @@ pub(crate) fn set_row(
     page: &mut Page,
     (y, height): (&mut f32, f32),
     (section, after_row): (u32, bool),
+    empty: bool,
 ) -> RowSet {
     let style = cx.style;
     let starts = !after_row || block.table.as_ref().is_some_and(|table| table.first);
-    let space = match page.is_past_end() || !starts {
+    let space = match empty || !starts {
         true => 0.0,
         false => block
             .space
@@ -82,7 +83,7 @@ pub(crate) fn set_row(
             RowSet::Set
         }
         // Taller than a page: as a paragraph, which goes on.
-        false if page.is_past_end() => RowSet::Paragraph,
+        false if empty => RowSet::Paragraph,
         false => RowSet::Next,
     }
 }

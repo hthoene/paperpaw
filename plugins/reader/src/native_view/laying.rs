@@ -32,6 +32,42 @@ impl Open {
         })
     }
 
+    /// Use the same faces, filters and line breaker as a visible page.
+    pub(super) fn measure(
+        &self,
+        host: &Host<'_>,
+        docs: &Documents,
+        setup: &Setup,
+        at: Locator,
+    ) -> Result<crate::native_index::Laid, Error> {
+        let area = self.area(setup).ok_or(Error::NoSpace)?;
+        self.with_faces(host, setup, |faces| {
+            let bounds = self.with_context(
+                host,
+                docs,
+                faces,
+                setup,
+                (at.section, at.offset),
+                area,
+                |cx| {
+                    paperpaw_sdk::layout::measure_page(
+                        cx,
+                        at,
+                        f32::from(area.height),
+                        paperpaw_sdk::native::work::should_yield,
+                    )
+                },
+            )?;
+            let (start, end) = bounds.unwrap_or((at, at));
+            Ok(crate::native_index::Laid {
+                start,
+                end,
+                past_end: bounds.is_none(),
+                unreliable: faces.take_failed(),
+            })
+        })
+    }
+
     /// The start of the line `at` falls in, the text set as the page is: a
     /// page shown from a place far from here (a search hit, a highlight, a
     /// percentage) starts with its whole line, as in Beta 3 (#441).
@@ -90,11 +126,13 @@ impl Open {
         if self.laid != Some(key) {
             return;
         }
-        if let Onto::Page(laid) = onto(self.lay(host, docs, &setup, end)) {
+        if let Ok((page, false)) = self.lay_flagged(host, docs, &setup, end)
+            && !page.is_past_end()
+        {
             self.ahead = Some(Ahead {
                 from: self.at,
                 key,
-                page: *laid,
+                page,
             });
         }
     }
@@ -257,6 +295,7 @@ impl Open {
             self.missing = pictures::Missing::default();
             self.missing.due = !page.images.is_empty();
             self.page = Some(page);
+            self.verified = !faces.take_failed();
             self.words = Vec::new();
             self.laid = Some(key);
         }

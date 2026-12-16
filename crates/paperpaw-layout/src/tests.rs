@@ -222,7 +222,7 @@ fn layout(doc: &Text, start: u32, height: f32, style: &Style) -> Page {
         hyphenate: None,
         pieces: None,
     };
-    layout_page(&cx, Locator::new(0, start), height).unwrap()
+    checked_layout(&cx, Locator::new(0, start), height)
 }
 
 #[test]
@@ -838,7 +838,7 @@ fn page_of(block: Block, start: u32, height: f32) -> Page {
     let doc = Blocks::new(move |at: Locator| (at.offset < end).then(|| block.clone()));
     let storage = paperpaw_document::NoStorage;
     let cx = LayoutContext::new(&doc, &storage, 40.0, &STYLE, &Units);
-    layout_page(&cx, Locator::new(0, start), height).unwrap()
+    checked_layout(&cx, Locator::new(0, start), height)
 }
 
 /// `words()` with a filter's translation inserted after it.
@@ -1221,4 +1221,24 @@ fn khmer_lines_are_as_wide_as_drawn() {
         // One more word and a space would not fit; nothing overflows.
         assert!(drawn > 8.0 && drawn <= 10.0, "{:?}: {drawn}", texts(&page));
     }
+}
+
+fn checked_layout(cx: &LayoutContext<'_>, at: Locator, height: f32) -> Page {
+    let page = layout_page(cx, at, height).unwrap();
+    let expected = (!page.is_past_end()).then_some((page.start, page.end));
+    assert_eq!(measure_page(cx, at, height, || false).unwrap(), expected);
+    page
+}
+
+#[test]
+fn a_cancelled_count_never_returns_a_partial_boundary() {
+    let doc = Text::new("one two three four five six seven eight");
+    let storage = paperpaw_document::NoStorage;
+    let cx = LayoutContext::new(&doc, &storage, 10.0, &STYLE, &Units);
+    static CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let interrupted = measure_page(&cx, Locator::START, 60.0, || {
+        CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) == 2
+    });
+    assert!(matches!(interrupted, Err(DocumentError::NotReady)));
+    checked_layout(&cx, Locator::START, 60.0);
 }

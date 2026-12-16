@@ -986,6 +986,14 @@ functions keep their behavior. Readers using `PageType` and
 selection. Their page indexes must use the current layout key;
 `layout::VERSION` is a cache revision, separate from the native plugin
 interface.
+For a background page count, `layout::measure_page` uses the same layout
+context and page height. It returns the start and end locators, or `None`
+at the end of the document. Ordinary lines need no paint data. Pass
+`native::work::should_yield` to let a linked host request a pause when an
+input arrives. On `DocumentError::NotReady` leave the index untouched and
+retry the same start later. Hosts without a shared input hint return
+`false`. Keep each callback bounded even on those hosts.
+
 For a compressed image, `zip::EntryReader::peek` returns the next
 chunk without consuming it. Inspect the header before choosing a decoder.
 Continue with the same reader and read to EOF to verify the checksum.

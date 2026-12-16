@@ -27,6 +27,24 @@ use super::{
 };
 use core::fmt;
 
+// A hint only. The queue stays with the shell, so observing it needs
+// no lock and never consumes a press. Only a linked host shares it.
+static YIELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether to give control back to the host before doing more background
+/// work. False when the host does not share a hint with this plugin.
+/// A plugin must still bound each callback independently.
+#[must_use]
+pub fn should_yield() -> bool {
+    YIELD.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set by the shell while an input is waiting for its main loop.
+#[cfg(feature = "kernel")]
+pub fn input_waiting(waiting: bool) {
+    YIELD.store(waiting, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Longest key, in bytes.
 pub const KEY_MAX_BYTES: usize = 64;
 /// Longest `after_ms`, `within_ms` and `every_ms`: seven days.

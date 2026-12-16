@@ -88,7 +88,7 @@ impl Face {
 
 /// Changes whenever the same input is laid out differently, so readers
 /// rebuild page indexes they cached.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 /// Measures text for the layout engine; readers implement it with their
 /// fonts.
@@ -1042,9 +1042,24 @@ pub fn layout_page(
     height: f32,
 ) -> Result<Page, DocumentError> {
     let mut marks = Vec::new();
-    let mut page = page::lay_page(cx, start, height, &mut marks)?;
+    let (mut page, _) = page::lay_page(cx, start, height, Some(&mut marks), || false)?;
     decor::rules(&mut page, &marks);
     Ok(page)
+}
+
+/// The same page boundaries as [`layout_page`], without constructing
+/// paint data for ordinary lines. Returns `None` beyond the last page.
+/// Tables, images and inserted content still take part in pagination.
+/// Returns [`DocumentError::NotReady`] if `should_yield` is set at a
+/// block or line boundary. Retry from the same start on a later callback.
+pub fn measure_page(
+    cx: &LayoutContext<'_>,
+    start: Locator,
+    height: f32,
+    should_yield: fn() -> bool,
+) -> Result<Option<(Locator, Locator)>, DocumentError> {
+    let (page, empty) = page::lay_page(cx, start, height, None, should_yield)?;
+    Ok((!empty).then_some((page.start, page.end)))
 }
 
 /// A block's lines: `(ascent, line height)`, the reader's (`reader`, as
@@ -1070,16 +1085,6 @@ fn block_line(block: &Block, style: &Style, reader: (f32, f32), em: f32) -> (f32
 fn block_leading(block: &Block, em: f32) -> f32 {
     let hundredths = block.leading_above.unwrap_or(0).min(MAX_LEADING_ABOVE);
     em * f32::from(hundredths) / 100.0
-}
-
-/// `page`, ending at `end`. A page that ends where it starts, or before,
-/// would be shown again and again.
-fn ended(mut page: Page, end: Locator) -> Result<Page, DocumentError> {
-    if end <= page.start {
-        return Err(malformed());
-    }
-    page.end = end;
-    Ok(page)
 }
 
 fn malformed() -> DocumentError {

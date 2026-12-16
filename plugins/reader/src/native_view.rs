@@ -111,6 +111,8 @@ struct Open {
     at: (u32, u32),
     /// The page on show, laid out at the first draw after it changed.
     page: Option<Page>,
+    /// Only a layout whose font reads succeeded may advance the index.
+    verified: bool,
     /// The words of `page` with their boxes (made with it): what a touch hits.
     words: Vec<Word>,
     /// What is chosen, looked up and followed on the page.
@@ -343,6 +345,7 @@ impl View {
             rtl,
             at,
             page: None,
+            verified: false,
             words: Vec::new(),
             marking: Marking::new(),
             marks,
@@ -1127,8 +1130,11 @@ impl Open {
             return;
         };
         if self.page.is_none() {
-            match self.lay(host, docs, &setup, self.at) {
-                Ok(page) => self.put_page(page, self.key(&setup)),
+            match self.lay_flagged(host, docs, &setup, self.at) {
+                Ok((page, failed)) => {
+                    self.put_page(page, self.key(&setup));
+                    self.verified = !failed;
+                }
                 Err(_) => return,
             }
         }
@@ -1288,6 +1294,7 @@ impl Open {
     /// so a page never shows or saves a mark by another page's words (#265).
     fn put_page(&mut self, page: Page, key: LayoutKey) {
         self.page = Some(page);
+        self.verified = false;
         self.missing = pictures::Missing::default();
         self.laid = Some(key);
         self.words = Vec::new();
@@ -1336,10 +1343,11 @@ impl Open {
                 && (ahead.page.start.section, ahead.page.start.offset) == end
         });
         let laid = match ahead {
-            Some(ahead) => Ok(ahead.page),
-            None => self.lay(host, docs, &setup, end),
+            Some(ahead) => Ok((ahead.page, false)),
+            None => self.lay_flagged(host, docs, &setup, end),
         };
-        match onto(laid) {
+        let verified = matches!(laid, Ok((_, false)));
+        match onto(laid.map(|(page, _)| page)) {
             Onto::Stay => {
                 self.distrust_index(host);
                 Ok(false)
@@ -1348,7 +1356,8 @@ impl Open {
             Onto::Page(laid) => {
                 let moved = self.next()?;
                 if moved {
-                    self.put_page(*laid, self.key(&setup));
+                    self.put_page(*laid, key);
+                    self.verified = verified;
                 }
                 Ok(moved)
             }
@@ -1376,6 +1385,7 @@ impl Open {
 
     /// The page before the one on show; whether there is one.
     fn previous(&mut self, host: &Host<'_>, docs: &Documents) -> Result<bool, Error> {
+        self.ahead = None;
         let before = match self.trail.pop() {
             Some(start) => Some(start),
             None => {
@@ -1386,6 +1396,24 @@ impl Open {
                 };
                 let setup = self.settings.setup(host)?;
                 let at = self.at;
+                self.ensure_counter(host, &setup);
+                let storage = paperpaw_sdk::native::storage::DataStorage::new(host);
+                // A stale or approximate index must never skip text. Keep the
+                // page used to validate the boundary so drawing needs no replay.
+                if let Some(start) = self
+                    .counter
+                    .as_ref()
+                    .and_then(|c| c.predecessor(&storage, at))
+                    && let Ok((page, false)) = self.lay_flagged(host, docs, &setup, start)
+                    && !page.is_past_end()
+                    && (page.start.section, page.start.offset) == start
+                    && (page.end.section, page.end.offset) == at
+                {
+                    self.at = start;
+                    self.put_page(page, self.key(&setup));
+                    self.verified = true;
+                    return Ok(true);
+                }
                 native_pages::page_before(from, at, BACK_LIMIT, |start| {
                     let page = self.lay(host, docs, &setup, start)?;
                     Ok((page.end.section, page.end.offset))

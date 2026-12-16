@@ -195,6 +195,7 @@ impl NativeReader {
         view.bind(instance.get());
         self.resting.retain(|(at, ..)| *at != instance);
         self.screens.open(instance, view)?;
+        self.start_preview(host);
         self.start_count(host);
         Ok(())
     }
@@ -222,6 +223,7 @@ impl NativeReader {
             .or_else(View::when_full)?;
         view.bind(instance.get());
         self.screens.open(instance, view)?;
+        self.start_preview(host);
         self.start_count(host);
         Ok(())
     }
@@ -933,6 +935,10 @@ impl NativeReader {
     /// has no work, the place is written at sleep, stop and close.
     fn start_quiet(&mut self, host: &Host<'_>) {
         self.declare_work(host, (QUIET_KEY, WORK_DUE), QUIET_MS);
+        self.start_preview(host);
+    }
+
+    fn start_preview(&mut self, host: &Host<'_>) {
         self.declare_work(host, (ahead::KEY, WORK_DUE), ahead::AFTER_MS);
     }
 

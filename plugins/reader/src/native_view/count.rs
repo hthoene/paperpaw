@@ -95,16 +95,37 @@ impl Open {
         let storage = DataStorage::new(host);
         let began = clock::micros(host).ok();
         let mut more = |laid| pace.goes_on(laid, began, clock::micros(host).ok());
+        let key = self.key(&setup);
         let step = counter.step(&storage, &mut more, &mut |at: Locator| {
-            let (page, unreliable) =
-                self.lay_flagged(host, docs, &setup, (at.section, at.offset))?;
-            Ok(Laid {
-                start: page.start,
-                end: page.end,
-                past_end: page.is_past_end(),
-                unreliable,
-            })
+            let shown = self
+                .page
+                .as_ref()
+                .filter(|p| self.verified && self.laid == Some(key) && p.start == at);
+            let prepared = self
+                .ahead
+                .as_ref()
+                .filter(|a| a.from == self.at && a.key == key && a.page.start == at);
+            if let Some(page) = shown.or_else(|| prepared.map(|a| &a.page)) {
+                return Ok(Laid {
+                    start: page.start,
+                    end: page.end,
+                    past_end: page.is_past_end(),
+                    unreliable: false,
+                });
+            }
+            // A cold section can need a full DEFLATE window. On a
+            // small reader release the speculative page before asking.
+            if at.offset == 0
+                && at.section != self.at.0
+                && matches!(pace, native_index::Pace::Pages(_))
+            {
+                self.ahead = None;
+            }
+            self.measure(host, docs, &setup, at)
         });
+        if counter.retrying() {
+            self.ahead = None;
+        }
         self.counter = Some(counter);
         match step {
             Step::More => Some(delay),
