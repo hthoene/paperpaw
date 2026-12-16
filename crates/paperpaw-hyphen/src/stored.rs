@@ -9,77 +9,34 @@
 //!
 //! # Memory and reads (measured with the 13 shipped tables)
 //!
-//! Kept: the index (about 2.25 bytes per block: a whole offset every 16
-//! blocks and a 16-bit step for each, `Offsets`, #306), the fences (4 bytes
-//! per block: the first four bytes of each block's first key, so a search is
-//! decided in memory and reads only the one block it needs), the exceptions
-//! whole, the filter of a small table or the short patterns of a large one
-//! (see below), and `cache` slots of the table's largest block each.
+//! The index takes about 2.25 bytes per block and the first four bytes
+//! of each block's first key cost four more. Exceptions stay in memory.
+//! Block slots each hold the largest block in the table. The other two
+//! structures are built in the same pass over the card as the first keys.
+//!
+//! - Below 256 blocks a Bloom filter uses eight bits per pattern.
+//! - At 256–512 blocks it uses six. One short entry per block and at
+//!   most four block slots let frequent one- and two-letter lookups
+//!   avoid the card. Other keys still go through the filter.
+//! - Above 512 blocks the short index takes 4 KiB and replaces the filter.
+//!
+//! Retained bytes from `tests/stored_budget.rs` on a 64-bit host.
 //!
 //! | table | file | index+fences | exceptions | blocks | max / avg block | heap, cache 4 | heap, cache 8 |
 //! |-------|-----:|-----:|-----:|-----:|-----:|-----:|-----:|
 //! | de | 351,145 | 14,344 | 0 | 2,295 | 214 / 148 | 19,456 | 19,456 |
 //! | nb | 251,949 | 10,726 | 17 | 1,716 | 184 / 142 | 15,735 | 15,735 |
-//! | ru (most exceptions) | 74,905 | 2,744 | 3,192 | 439 | 220 / 159 | 14,000 | 15,040 |
-//! | en | 41,460 | 1,932 | 169 | 309 | 164 / 129 | 7,861 | 8,677 |
+//! | ru (most exceptions) | 74,905 | 2,744 | 3,192 | 439 | 220 / 159 | 15,134 | 15,134 |
+//! | en | 41,460 | 1,932 | 169 | 309 | 164 / 129 | 8,735 | 8,735 |
 //! | it (smallest) | 2,341 | 150 | 0 | 24 | 145 / 92 | 1,274 | 2,014 |
 //!
-//! The retained heap is the file's pattern data replaced by about 6.25 bytes
-//! per block, and the filter or the short patterns: at most about 20 KB for
-//! the largest table (`de`), against 351 KB on the card. The caps are those
-//! of the shared check: [`MAX_BLOCKS`] (4,096, the most shipped is 2,295,
-//! `de`), [`MAX_BLOCK_BYTES`] (512, the largest shipped is 346, `uk`) and
-//! [`MAX_EXCEPTION_BYTES`] (8 KiB, the largest shipped is 3,192, `ru`);
-//! larger tables are refused at open with [`TableError::TooLarge`], before
-//! anything grows with them. With them the retained heap of any table is at
-//! most: index and fences 25 KiB, the short patterns 4 KiB (or, for at most
-//! 512 blocks, a filter of 8 KiB), exceptions 8 KiB, and the cache, one
-//! [`MAX_BLOCK_BYTES`] slot per cached block (at most 4 above 512 blocks).
-//! That is about 39 KiB with [`CACHE_BLOCKS`] (8) and about 53 KiB with
-//! [`MAX_CACHE_BLOCKS`] (64). On the X4 (about 256 KiB of heap) the caller
-//! passes [`CACHE_BLOCKS`] or fewer: the worst case is then 39 KiB, against
-//! about 20 KB measured for `de`, the largest shipped table.
+//! The header and block limits in [`check_source`] bound the allocations.
+//! [`StoredPatterns::heap_bound`] also includes 512 bytes of scratch space
+//! for opening. The caller budgets 48 KiB for two open tables.
 //!
-//! Reads: opening reads the fences in sector-aligned 512-byte windows, so
-//! each sector of the patterns about once, plus a few reads for the check,
-//! the index and the exceptions, all in file order: 708 reads for `de` (686
-//! sectors; one 5-byte read per block made it 2,305), 10 for `it`
-//! (`tests/stored.rs`, `opening_reads_each_sector_of_the_patterns_about_once`).
-//! The card reads whole sectors either way; what this saves is calls.
-//! Hyphenating a word looks up every substring of it: pseudo-words of 4 to
-//! 14 letters made from pattern keys (not running text: a worst case, as
-//! real words repeat and share blocks) cost, with cache 4, about 26 reads a
-//! word for `de` (7,800 per 300-word page, cold or warm alike, worst word
-//! 59), 19 for `en` (5,800 per page, worst 40) and 7 for `pt` (2,000 per
-//! page). Cache 8 instead of 4 saves 2 % for the large tables (`de`, `nb`)
-//! and 10 to 25 % for the small ones (`da`, `fr`, `pl`, `it`, `pt`): the
-//! cache pays off only when it holds a good part of the table. Without the fences a
-//! word cost about 290 reads for `de` (the binary search read a block per
-//! step); that is why they are kept.
-//!
-//! Short keys (#404): a word asks for every substring of it, and with no filter
-//! (`de`, `nb`, `nl`: more than 512 blocks) about half the reads were for keys of one
-//! or two letters, each start of the word being another letter and so another
-//! block. These tables keep their patterns of one or two letters (545, 532 and
-//! 554 of them; at most 640 are kept, else none) and the set of prefixes the
-//! longer ones start with, 4,096 bytes in all (`short`), and answer such keys
-//! without a read, a pattern or not. Their cache is 4 blocks, not 8 (about
-//! 1 KB back): measured heap at cache 8, `de` 16,376 to 19,456, `nb` 12,535 to
-//! 15,735, `nl` 7,306 to 10,574 (+3.1 to +3.3 KB; the other ten tables are
-//! unchanged, the bound of the two largest together was 45.7 KB of the 48 KiB;
-//! 38.7 KB since the index is charged as `Offsets` keeps it). Reads a word
-//! (1,000 words of 6 to 14 letters, cache 8): `de` 30 to 14, `nb` 28 to 13,
-//! `nl` 25 to 11; the other tables are unchanged. The opening is one pass
-//! over the patterns for the fences, the filter and the short patterns
-//! together (it was two for a table with a filter): a little over one read
-//! per sector, as a window ends before the block that does not fit.
-//!
-//! What this does not say: the time of a read on the X4 (a FAT read of 5 to
-//! 350 bytes through the sector cache). That measurement waits for the owner
-//! (a device); the numbers above are read counts from `tests/stored_budget.rs`
-//! (`cargo test -p paperpaw-hyphen --features kernel --test stored_budget --
-//! --nocapture`). A page-level word cache in the caller would cut reads more
-//! than a bigger block cache.
+//! Reproduce the heap and read counts with
+//! `cargo test -p paperpaw-hyphen --features kernel --test stored_budget -- --nocapture`.
+//! These are calls to [`Source`]. The card may serve several from one sector.
 
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -141,16 +98,18 @@ struct Slot {
 /// Tables of at most this many blocks (8,192 patterns, the shipped ones but
 /// the largest) keep a [`Filter`].
 const FILTER_BLOCKS: usize = 512;
-/// Blocks cached for the tables above that.
+/// From here, use four block slots and part of the filter budget to keep
+/// short patterns. Smaller tables benefit more from the full block cache.
+const SHORT_FROM: usize = 256;
+/// Blocks cached when the short patterns are indexed.
 const LARGE_TABLE_SLOTS: usize = 4;
-/// Bits kept for each pattern of the filter, and the places a key sets.
-const FILTER_BITS: usize = 8;
+/// Number of bits a key sets in the filter.
 const FILTER_HASHES: u32 = 5;
 
 /// Which keys a table may have: a Bloom filter of its patterns. A key it
 /// does not know is no pattern, and the block that would hold it is not read
 /// (most of what a word asks is no pattern). One it knows is looked up in its
-/// block as before, so a false yes (about 6 in 100 keys) only costs a read.
+/// block as before, so a false yes only costs a read.
 struct Filter {
     bits: Vec<u8>,
 }
@@ -159,7 +118,8 @@ impl Filter {
     /// Bytes for a table of `blocks` blocks, 0 where it has none.
     fn bytes_for(blocks: usize) -> usize {
         if (1..=FILTER_BLOCKS).contains(&blocks) {
-            (blocks * BLOCK * FILTER_BITS).div_ceil(8)
+            let bits = if blocks >= SHORT_FROM { 6 } else { 8 };
+            (blocks * BLOCK * bits).div_ceil(8)
         } else {
             0
         }
@@ -222,7 +182,7 @@ pub struct StoredPatterns<S: Source> {
     exception_count: usize,
     /// Which keys the table may have, where it is small enough to keep one.
     filter: Option<Filter>,
-    /// The patterns of one or two letters, for the tables without a filter.
+    /// Frequent lookups that can be answered without reading a block.
     short: Option<Short>,
     slots: Vec<Slot>,
     clock: u64,
@@ -250,19 +210,19 @@ fn heap_needed(blocks: u32, exceptions_len: u32, largest_block: u32, cache_block
     Offsets::bytes_for(blocks)
         + blocks * core::mem::size_of::<[u8; 4]>()
         + Filter::bytes_for(blocks)
-        + short_bytes(blocks)
+        + short_entries(blocks).map_or(0, short::bytes_for)
         + exceptions_len as usize
         + cache_blocks * (core::mem::size_of::<Slot>() + largest_block as usize)
         + SCRATCH
 }
 
-/// Bytes of the short patterns kept for a table of `blocks` blocks: those
-/// without a filter keep them (see [`short`]).
-fn short_bytes(blocks: usize) -> usize {
+/// The middle tier keeps one short entry per block alongside the filter.
+/// Above the filter limit, devote the full 4 KiB to short patterns.
+fn short_entries(blocks: usize) -> Option<usize> {
     if blocks > FILTER_BLOCKS {
-        short::BYTES
+        Some(short::MAX_ENTRIES)
     } else {
-        0
+        (blocks >= SHORT_FROM).then_some(blocks)
     }
 }
 
@@ -271,7 +231,7 @@ fn short_bytes(blocks: usize) -> usize {
 /// paid back from the cache).
 fn cache_slots(blocks: usize, cache_blocks: usize) -> usize {
     let cache_blocks = cache_blocks.clamp(1, MAX_CACHE_BLOCKS);
-    if blocks > FILTER_BLOCKS {
+    if short_entries(blocks).is_some() {
         cache_blocks.min(LARGE_TABLE_SLOTS)
     } else {
         cache_blocks
@@ -408,8 +368,7 @@ fn fence<E>(block: &[u8]) -> Result<[u8; 4], Unread<E>> {
     Ok(fence)
 }
 
-/// The patterns of `block` go to the filter and the short patterns; where
-/// one does not parse, neither is kept.
+/// Feed both indexes from the same block. Drop both on a parse error.
 fn feed(block: &[u8], filter: &mut Option<Filter>, short: &mut Option<Short>) {
     if filter.is_none() && short.is_none() {
         return;
@@ -543,12 +502,8 @@ impl<S: Source> StoredPatterns<S> {
         })
     }
 
-    /// One pass over the patterns, in windows of `scratch` that each hold
-    /// whole blocks, makes what is kept of them: the fences (the start of
-    /// each block's first key), the filter of a small table and the short
-    /// patterns of a large one. The filter and the short patterns are left
-    /// out where the patterns do not parse or there is no room for them (the
-    /// table is then used without); the fences are not optional.
+    /// One pass in windows of whole blocks builds the fences and whichever
+    /// indexes the table uses. A malformed entry invalidates both indexes.
     fn scan(
         src: &mut S,
         layout: &Layout,
@@ -558,8 +513,8 @@ impl<S: Source> StoredPatterns<S> {
         let mut fences = reserved::<[u8; 4]>(index.len()).map_err(|_| Unread::NoMemory)?;
         let mut filter = Filter::new(index.len());
         // The heap is taken like the fences': none is `NoMemory`.
-        let mut short = if index.len() > FILTER_BLOCKS {
-            Some(Short::new().ok_or(Unread::NoMemory)?)
+        let mut short = if let Some(capacity) = short_entries(index.len()) {
+            Some(Short::new(capacity).ok_or(Unread::NoMemory)?)
         } else {
             None
         };

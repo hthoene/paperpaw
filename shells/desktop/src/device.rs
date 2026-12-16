@@ -1236,6 +1236,38 @@ mod tests {
         (device, root)
     }
 
+    #[test]
+    fn wifi_page_retries_an_empty_scan_only_once() {
+        use paperpaw_core::WifiEvent;
+
+        let _one = crate::one_device_at_a_time();
+        let (mut device, root) = device("wifi-empty");
+        device.run_action(paperpaw_core::sdk::Id::parse("wifi.open").unwrap());
+        device.wifi.apply(WifiCommand::On, device.now());
+        device.advance(500);
+        device.tick_if_due();
+        for _ in 0..2 {
+            // Replace the pretend radio's usual reply with an empty list.
+            let due = device.wifi.next_due().expect("a scan was requested");
+            device.advance(due.0.saturating_sub(device.now().0));
+            let now = device.now();
+            assert!(matches!(
+                device.wifi.take_due(now),
+                Some(WifiEvent::Scanned(_))
+            ));
+            let effects = budget::track(|| {
+                device
+                    .kernel
+                    .wifi_event(now, WifiEvent::Scanned(Vec::new()))
+            });
+            device.execute(effects);
+        }
+        assert_eq!(device.wifi.next_due(), None);
+        assert!(!device.kernel.wifi_model().unwrap().scanning);
+        drop(device);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// A run on simulated time keeps its secrets file in memory: the card's
     /// own file is byte for byte what it was; a real run whose card cannot be
     /// opened has no store at all (`core.secrets` is not wired).

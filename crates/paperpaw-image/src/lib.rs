@@ -32,6 +32,10 @@ mod png;
 mod png_write;
 mod progressive;
 
+pub use progressive::heap_free;
+#[cfg(feature = "kernel")]
+pub use progressive::set_heap_free;
+
 use core::fmt;
 
 pub use alpha::{AlphaFile, AlphaWriter};

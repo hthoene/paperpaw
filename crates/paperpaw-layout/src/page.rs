@@ -12,8 +12,8 @@ use crate::levels::BlockLevels;
 use crate::{
     BookStyles, Face, HEADING_SPACE, LayoutContext, MAX_JUSTIFY_GAP, MIN_LINE_HEIGHT, Page,
     PageImage, PageLine, ScriptOptions, annotate, block_align, block_em, block_face, block_leading,
-    block_line, decor, ended, first_indent, hanging, inserted, line_bidi, line_runs, malformed,
-    measure, placed_x, table, word_sources,
+    block_line, decor, first_indent, hanging, inserted, line_bidi, line_runs, malformed, measure,
+    placed_x, table, word_sources,
 };
 
 /// [`crate::layout_page`], noting in `marks` the lines that have rules
@@ -22,12 +22,15 @@ pub(crate) fn lay_page(
     cx: &LayoutContext<'_>,
     start: Locator,
     height: f32,
-    marks: &mut Vec<decor::Mark>,
-) -> Result<Page, DocumentError> {
+    marks: Option<&mut Vec<decor::Mark>>,
+    should_yield: fn() -> bool,
+) -> Result<(Page, bool), DocumentError> {
     let mut run = Run {
         cx,
         height,
         marks,
+        measured_lines: 0,
+        should_yield,
         page: Page {
             start,
             end: start,
@@ -45,23 +48,27 @@ pub(crate) fn lay_page(
     };
     // Room for as many lines as body text fills the page with, so that the
     // list does not double past them; what is left is given back.
-    let lines = (height / run.body_line) as usize + 1;
-    let _ = run
-        .page
-        .lines
-        .try_reserve_exact(lines.min(MAX_RESERVED_LINES));
-    let mut page = lay_blocks(run)?;
-    page.lines.shrink_to_fit();
-    Ok(page)
+    if run.marks.is_some() {
+        let lines = (height / run.body_line) as usize + 1;
+        let _ = run
+            .page
+            .lines
+            .try_reserve_exact(lines.min(MAX_RESERVED_LINES));
+    }
+    lay_blocks(&mut run)?;
+    run.page.lines.shrink_to_fit();
+    let empty = run.empty();
+    Ok((run.page, empty))
 }
 
 /// The most lines a page reserves room for before it is laid out.
 const MAX_RESERVED_LINES: usize = 128;
 
 /// The blocks of `run` from its start, until the page is full.
-fn lay_blocks(mut run: Run<'_, '_>) -> Result<Page, DocumentError> {
+fn lay_blocks(run: &mut Run<'_, '_>) -> Result<(), DocumentError> {
     let cx = run.cx;
     loop {
+        run.check_input()?;
         let Some(block) = cx.document.block_at(cx.storage, run.at)? else {
             if run.next_section() {
                 continue;
@@ -70,12 +77,18 @@ fn lay_blocks(mut run: Run<'_, '_>) -> Result<Page, DocumentError> {
         };
         match run.block(&block)? {
             Flow::Go => run.at = Locator::new(run.at.section, block.end),
-            Flow::End(end) => return ended(run.page, end),
-            Flow::Done => return Ok(run.page),
+            Flow::End(end) => {
+                if end <= run.page.start {
+                    return Err(malformed());
+                }
+                run.page.end = end;
+                return Ok(());
+            }
+            Flow::Done => return Ok(()),
         }
     }
     run.page.end = run.at;
-    Ok(run.page)
+    Ok(())
 }
 
 /// What comes after a block.
@@ -92,7 +105,11 @@ enum Flow {
 struct Run<'c, 'm> {
     cx: &'c LayoutContext<'c>,
     height: f32,
-    marks: &'m mut Vec<decor::Mark>,
+    /// Only a screen needs paint data. Counting retains the same logical
+    /// line numbers for heading, widow and orphan rollback.
+    marks: Option<&'m mut Vec<decor::Mark>>,
+    measured_lines: usize,
+    should_yield: fn() -> bool,
     page: Page,
     /// Where the next block starts.
     at: Locator,
@@ -150,6 +167,34 @@ enum Break {
 }
 
 impl Run<'_, '_> {
+    fn check_input(&self) -> Result<(), DocumentError> {
+        if self.marks.is_none() && (self.should_yield)() {
+            return Err(DocumentError::NotReady);
+        }
+        Ok(())
+    }
+
+    fn lines(&self) -> usize {
+        self.measured_lines + self.page.lines.len()
+    }
+
+    fn empty(&self) -> bool {
+        self.measured_lines == 0 && self.page.is_past_end()
+    }
+
+    fn truncate(&mut self, n: usize) {
+        self.measured_lines = self.measured_lines.min(n);
+        self.page.lines.truncate(n - self.measured_lines);
+    }
+
+    fn extend(&mut self, lines: Vec<PageLine>) {
+        if self.marks.is_some() {
+            self.page.lines.extend(lines);
+        } else {
+            self.measured_lines += lines.len();
+        }
+    }
+
     /// At the end of a section: whether the next one starts this page.
     /// Chapters start on a new page.
     fn next_section(&mut self) -> bool {
@@ -160,7 +205,7 @@ impl Run<'_, '_> {
             .filter(|&n| n < self.cx.document.sections());
         if let Some(next) = next {
             self.at = Locator::new(next, 0);
-            if self.page.is_past_end() {
+            if self.empty() {
                 self.page.start = self.at;
                 return true;
             }
@@ -179,21 +224,29 @@ impl Run<'_, '_> {
         } else {
             0
         };
-        if self.page.is_past_end() && from == 0 && at.offset < block.start {
+        if self.empty() && from == 0 && at.offset < block.start {
             self.page.start = Locator::new(at.section, block.start);
         }
         // What follows a heading, if this block does.
         let after_heading = self.heading_before.take();
         let after_row = core::mem::replace(&mut self.in_table, false);
         if block.kind == BlockKind::TableRow && from == 0 {
+            let empty = self.empty();
             match table::set_row(
                 self.cx,
                 block,
                 &mut self.page,
                 (&mut self.y, self.height),
                 (at.section, after_row),
+                empty,
             ) {
                 table::RowSet::Set => {
+                    // A table with empty cells still has rules, so it
+                    // remains visible even when no lines were added.
+                    if self.marks.is_none() {
+                        self.measured_lines += self.page.lines.len();
+                        self.page.lines.clear();
+                    }
                     self.in_table = true;
                     return Ok(Flow::Go);
                 }
@@ -201,7 +254,7 @@ impl Run<'_, '_> {
                     return Ok(match after_heading {
                         // The heading just before goes along.
                         Some((kept, start, true)) => {
-                            self.page.lines.truncate(kept);
+                            self.truncate(kept);
                             Flow::End(start)
                         }
                         _ => Flow::End(Locator::new(at.section, block.start)),
@@ -220,6 +273,7 @@ impl Run<'_, '_> {
             paragraph.page_last = self.page_last(&paragraph);
         }
         for n in 0..paragraph.lines.len() {
+            self.check_input()?;
             if let Some(end) = self.line(&paragraph, n) {
                 return Ok(Flow::End(end));
             }
@@ -237,15 +291,15 @@ impl Run<'_, '_> {
         let width = self.cx.width;
         let scale = (width / image.width as f32).min(height / image.height as f32);
         let (w, h) = (image.width as f32 * scale, image.height as f32 * scale);
-        let spacing = if self.page.is_past_end() {
+        let spacing = if self.empty() {
             0.0
         } else {
             self.cx.style.paragraph_spacing.max(self.body_line * 0.5)
         };
-        if !self.page.is_past_end() && self.y + spacing + h > height {
+        if !self.empty() && self.y + spacing + h > height {
             return Flow::End(Locator::new(at.section, block.start));
         }
-        if self.page.is_past_end() {
+        if self.empty() {
             self.page.start = Locator::new(at.section, block.start);
         }
         self.y += spacing;
@@ -280,7 +334,7 @@ impl Run<'_, '_> {
         self.carried.clear();
         let (above, below) = annotated.as_ref().map_or((0.0, 0.0), annotate::Rooms::room);
         let leading = block_leading(block, em).max(above);
-        let had_content = !self.page.is_past_end();
+        let had_content = !self.empty();
         let at_block_start = from == 0 && !block.continues;
         // The book's space where it sets one. At the top of a page only
         // where a chapter starts, for example a title set lower.
@@ -337,7 +391,7 @@ impl Run<'_, '_> {
             letters: line_height,
             leading,
             annotated,
-            lines_before: self.page.lines.len(),
+            lines_before: self.lines(),
             had_content,
             after_heading,
             levels,
@@ -356,8 +410,14 @@ impl Run<'_, '_> {
         let (line, (first_x, available)) = &p.lines[n];
         let (first_x, available) = (*first_x, *available);
         let fits = self.y + p.line_height <= self.height;
-        if !fits && !self.page.is_past_end() {
+        if !fits && !self.empty() {
             return Some(self.break_in(p, n));
+        }
+        if self.marks.is_none() {
+            let cap = drop_cap::BUILT && line.range.start == 0 && p.cap.is_some();
+            self.measured_lines += 1 + usize::from(cap);
+            self.y += p.line_height;
+            return None;
         }
         // Punctuation hung out of the measure, where asked for.
         let (hang_start, hang_end) =
@@ -397,7 +457,7 @@ impl Run<'_, '_> {
     /// a page with nothing on it yet), then the page breaks as
     /// [`Self::break_at`] says.
     fn page_last(&self, p: &Paragraph<'_>) -> Option<usize> {
-        let (mut y, mut empty) = (self.y, self.page.is_past_end());
+        let (mut y, mut empty) = (self.y, self.empty());
         for n in 0..p.lines.len() {
             if y + p.line_height > self.height && !empty {
                 return match self.break_at(p, n) {
@@ -419,16 +479,16 @@ impl Run<'_, '_> {
             |i: usize| Locator::new(section, block.source_offset(p.lines[i].0.range.start));
         match self.break_at(p, n) {
             Break::Heading(kept, start) => {
-                self.page.lines.truncate(kept);
+                self.truncate(kept);
                 start
             }
             Break::Whole => {
-                self.page.lines.truncate(p.lines_before);
+                self.truncate(p.lines_before);
                 line_start(0)
             }
             Break::After(stay) => {
                 let back = n - stay;
-                self.page.lines.truncate(self.page.lines.len() - back);
+                self.truncate(self.lines() - back);
                 line_start(stay)
             }
         }
@@ -542,8 +602,8 @@ impl Run<'_, '_> {
             bidi,
             hyphen: line.hyphen,
         });
-        if let Some((kind, left, right)) = p.sides {
-            self.marks.push(decor::Mark {
+        if let (Some((kind, left, right)), Some(marks)) = (p.sides, &mut self.marks) {
+            marks.push(decor::Mark {
                 line: self.page.lines.len() - 1,
                 kind,
                 top: self.y,
@@ -569,27 +629,27 @@ impl Run<'_, '_> {
                 // fits there. Where it would not fit on any page, or that
                 // line starts the page, what fits stays here and the rest
                 // goes: what is inserted has no place to go on from.
-                let last = self.page.lines.len().saturating_sub(1);
+                let last = self.lines().saturating_sub(1);
                 let (_, tall, _) = inserted::lines(block, cx, section, 0.0, f32::INFINITY);
-                if self.page.lines.len() > p.lines_before
+                if self.lines() > p.lines_before
                     && last > 0
                     && p.line_height + tall <= height
                     && let Some((line, _)) = p.lines.last()
                 {
-                    self.page.lines.truncate(last);
+                    self.truncate(last);
                     return Flow::End(Locator::new(section, block.source_offset(line.range.start)));
                 }
-                self.page.lines.extend(placed);
+                self.extend(placed);
                 self.page.end = Locator::new(section, block.end);
                 return Flow::Done;
             }
-            self.page.lines.extend(placed);
+            self.extend(placed);
             self.y = below;
         }
         // A heading needs at least one line of what follows on its page.
         let heading_start = Locator::new(section, block.source_offset(p.from));
         if p.heading > 0 && p.had_content && self.y + self.body_line > height {
-            self.page.lines.truncate(p.lines_before);
+            self.truncate(p.lines_before);
             return Flow::End(heading_start);
         }
         if p.heading > 0 {

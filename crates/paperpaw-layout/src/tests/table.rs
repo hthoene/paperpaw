@@ -37,7 +37,7 @@ fn laid(blocks: Vec<Block>, width: f32, height: f32) -> Page {
     });
     let storage = paperpaw_document::NoStorage;
     let cx = LayoutContext::new(&doc, &storage, width, &STYLE, &Units);
-    layout_page(&cx, Locator::START, height).unwrap()
+    super::checked_layout(&cx, Locator::START, height)
 }
 
 fn rules(page: &Page) -> Vec<(f32, f32, f32, f32)> {

@@ -98,6 +98,9 @@ pub const fn paperpaw_graphics::Blit::dither(self, paperpaw_graphics::Dither) ->
 pub const fn paperpaw_graphics::Blit::scale(self, u8) -> Self
 pub struct paperpaw_graphics::Canvas<'a>
 impl paperpaw_graphics::Canvas<'_>
+pub fn paperpaw_graphics::Canvas<'_>::draw_mono_mask(&mut self, i32, i32, u16, &[u16], paperpaw_platform::pixel::Color) -> bool
+pub fn paperpaw_graphics::Canvas<'_>::overlay_ink(&mut self, &paperpaw_graphics::Framebuffer) -> bool
+impl paperpaw_graphics::Canvas<'_>
 pub fn paperpaw_graphics::Canvas<'_>::try_describe(&mut self, paperpaw_graphics::Described, &str, usize, usize) -> bool
 impl<'a> paperpaw_graphics::Canvas<'a>
 pub fn paperpaw_graphics::Canvas<'a>::blit(&mut self, &paperpaw_graphics::Bitmap<'_>, paperpaw_graphics::Blit)

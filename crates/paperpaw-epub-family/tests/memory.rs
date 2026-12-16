@@ -1,4 +1,4 @@
-//! Memory a hostile position asks for: the largest single allocation is
+//! The largest single allocation while reading a book is
 //! recorded by this test binary's allocator (the only test in it, so no
 //! other test's allocations count).
 
@@ -13,7 +13,7 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::book;
+use common::{book, book_with, text};
 use paperpaw_epub_family::EpubDocument;
 use paperpaw_sdk::MemoryStorage;
 use paperpaw_sdk::document::{Document, Locator};
@@ -52,6 +52,27 @@ unsafe impl GlobalAlloc for Largest {
 static ALLOCATOR: Largest = Largest;
 
 #[test]
+fn largest_allocations_when_reading() {
+    xpointers_of_positions_far_past_a_chapters_end_ask_little_memory();
+    dense_styles_fit_alongside_the_zip_window();
+}
+
+fn dense_styles_fit_alongside_the_zip_window() {
+    let css: String = (0..512)
+        .map(|i| format!("p.note{i} {{ display: none }}\n"))
+        .collect();
+    let chapter = String::from(r#"<p class="note511">Hidden</p><p>Visible</p>"#);
+    let bytes = book_with(&[chapter], &css, &[], false);
+    let storage = MemoryStorage::new().with("book.epub", bytes);
+    LARGEST.store(0, Ordering::Relaxed);
+    let doc = EpubDocument::open(&storage, "book.epub").unwrap();
+    let shown = text(&doc, &storage);
+    let largest = LARGEST.load(Ordering::Relaxed);
+    assert_eq!(shown.trim(), "Visible");
+    // Previously a single array of decoded rules took 56 KiB here.
+    assert!(largest <= 32 * 1024, "{largest} bytes");
+}
+
 fn xpointers_of_positions_far_past_a_chapters_end_ask_little_memory() {
     // A position kept from a longer edition of the book, or a stray one:
     // `xpointer` reads from the last text node to the position into one

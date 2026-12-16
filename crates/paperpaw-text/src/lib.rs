@@ -243,16 +243,24 @@ pub fn draw_text(
     } = *style;
     let mut pen = x;
     let mut before = None;
+    let mono = cache.mono_ink(style, canvas);
     for ch in text.chars() {
         if let Some(left) = before {
             pen += font.kern(left, ch, size);
         }
         before = Some(ch);
-        let glyph = cache.glyph(font_index, font, ch, size);
         let mark = is_mark(ch);
-        // Saturating: a pen far out (absurd advances) draws nothing.
-        let gx = glyph_x(pen, glyph.left, mark && !based);
+        let lone = mark && !based;
         based |= !mark;
+        if let Some(ink) = mono
+            && let Some(stamp) = cache.stamp(style, ch, ink)
+            && let Some(width) = stamp.draw(canvas, style, pen, baseline, lone)
+        {
+            pen += width;
+            continue;
+        }
+        let glyph = cache.glyph(font_index, font, ch, size);
+        let gx = glyph_x(pen, glyph.left, lone);
         paint(canvas, &glyph, gx, baseline, style);
         pen += glyph.advance;
     }

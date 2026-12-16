@@ -539,24 +539,32 @@ fn a_large_table_reads_about_half_the_blocks_for_a_word() {
     }
 }
 
-/// A table with more patterns of one or two letters than are kept (here 676
-/// of 26 letters) keeps none, and says the same as the slice.
+/// Both tiers keep only a sorted prefix of these 676 short patterns.
 #[test]
-fn a_large_table_with_too_many_short_patterns_is_read_from_the_card() {
+fn short_patterns_past_the_index_still_match() {
+    for third_letters in [6, 26] {
+        compare_partial_index(third_letters);
+    }
+}
+
+fn compare_partial_index(third_letters: usize) {
     let letters: Vec<char> = ('a'..='z').collect();
     let mut patterns = String::new();
     for &a in &letters {
         for &b in &letters {
             patterns.push_str(&format!("{a}1{b} "));
-            for &c in &letters {
+            for &c in &letters[..third_letters] {
                 patterns.push_str(&format!("{a}{b}2{c} "));
             }
         }
     }
     let table = compile(&patterns, "", 1, 1);
-    assert!(check_table(&table).unwrap().blocks > 512);
+    let blocks = check_table(&table).unwrap().blocks;
+    assert!(blocks >= 256);
+    assert_eq!(blocks > 512, third_letters == 26);
     let mut stored = open(&table, 8);
     let whole = Patterns::new(&table).unwrap();
+    assert_eq!(stored_breaks(&mut stored, "zz"), [1]);
     let mut rng = Rng(11);
     for _ in 0..300 {
         let word: String = (0..4 + rng.below(8))

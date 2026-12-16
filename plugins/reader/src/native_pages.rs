@@ -420,6 +420,11 @@ impl Trail {
         Ok(())
     }
 
+    /// Where the next turn back would go, without consuming it.
+    pub(crate) fn previous(&self) -> Option<(u32, u32)> {
+        self.starts.last().copied()
+    }
+
     /// The start of the page before, forgetting it.
     pub fn pop(&mut self) -> Option<(u32, u32)> {
         self.starts.pop()

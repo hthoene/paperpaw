@@ -193,3 +193,4 @@ pub fn paperpaw_layout::Typesetter::kern(&self, paperpaw_layout::Face, char, cha
 pub fn paperpaw_layout::Typesetter::line(&self, paperpaw_layout::Face) -> (f32, f32)
 pub fn paperpaw_layout::layout_page(&paperpaw_layout::LayoutContext<'_>, paperpaw_document::Locator, f32) -> core::result::Result<paperpaw_layout::Page, paperpaw_document::DocumentError>
 pub fn paperpaw_layout::line_start(&paperpaw_layout::LayoutContext<'_>, paperpaw_document::Locator) -> core::result::Result<paperpaw_document::Locator, paperpaw_document::DocumentError>
+pub fn paperpaw_layout::measure_page(&paperpaw_layout::LayoutContext<'_>, paperpaw_document::Locator, f32, fn() -> bool) -> core::result::Result<core::option::Option<(paperpaw_document::Locator, paperpaw_document::Locator)>, paperpaw_document::DocumentError>

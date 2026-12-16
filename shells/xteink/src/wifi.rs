@@ -134,6 +134,40 @@ async fn within<F: Future>(ms: u64, future: F) -> Option<F::Output> {
     .await
 }
 
+/// Retain the reason for an empty list in the device log. No network
+/// names or addresses are logged.
+async fn scan(controller: &mut WifiController<'_>) -> Option<Found> {
+    let config = ScanConfig::default().with_max(SCAN_MAX);
+    let found = match within(WAIT_MS, controller.scan_async(&config)).await {
+        Some(Ok(found)) => found,
+        Some(Err(error)) => {
+            log::warn!("wifi: scan failed: {error:?}");
+            return None;
+        }
+        None => {
+            log::warn!("wifi: scan timed out");
+            return None;
+        }
+    };
+    log::info!("wifi: scan returned {} access points", found.len());
+    let security = found
+        .iter()
+        .filter_map(|ap| Some((String::from(ap.ssid.as_str()), ap.auth_method?)))
+        .collect();
+    let networks = found
+        .into_iter()
+        .map(|ap| {
+            WifiNetwork::new(
+                String::from(ap.ssid.as_str()),
+                ap.signal_strength,
+                ap.auth_method
+                    .is_some_and(|m| m != AuthenticationMethod::None),
+            )
+        })
+        .collect();
+    Some((networks, security))
+}
+
 /// How to join a network the last scan found with `method`, with
 /// `password`: with the security it asks for, which the radio takes as
 /// the least it accepts (so WPA2 also joins a WPA2/WPA3 network, and WPA3
@@ -455,28 +489,7 @@ impl Radio {
             WifiCommand::Scan => {
                 mark(at::RADIO_SCAN);
                 Box::pin(async move {
-                    let config = ScanConfig::default().with_max(SCAN_MAX);
-                    let found = within(WAIT_MS, controller.scan_async(&config)).await;
-                    let found = found.and_then(Result::ok).map(|found| {
-                        let security = found
-                            .iter()
-                            .filter_map(|ap| {
-                                Some((String::from(ap.ssid.as_str()), ap.auth_method?))
-                            })
-                            .collect();
-                        let networks = found
-                            .into_iter()
-                            .map(|ap| {
-                                WifiNetwork::new(
-                                    String::from(ap.ssid.as_str()),
-                                    ap.signal_strength,
-                                    ap.auth_method
-                                        .is_some_and(|m| m != AuthenticationMethod::None),
-                                )
-                            })
-                            .collect();
-                        (networks, security)
-                    });
+                    let found = scan(controller).await;
                     (Outcome::Scanned(found), controller)
                 })
             }

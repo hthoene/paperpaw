@@ -878,13 +878,14 @@ impl Firmware {
             {
                 self.state.usb_drive |= effects.usb_drive();
             }
-            // Anything but a paced frame waits for the one on its way.
-            let paced = effects.refresh().is_some_and(|(_, mode)| self.paced(mode))
-                && !effects.restart()
-                && !effects.proceed()
-                && !effects.grays()
-                && self.kernel.rotation() == self.panel.rotation();
-            if !paced {
+            // A timer without a redraw can prepare the adjacent page
+            // while a cleaning refresh is still on the panel.
+            let must_wait = effects.restart()
+                || effects.proceed()
+                || effects.grays()
+                || self.kernel.rotation() != self.panel.rotation();
+            let paced = !must_wait && effects.refresh().is_some_and(|(_, mode)| self.paced(mode));
+            if must_wait || (!paced && effects.refresh().is_some()) {
                 self.settle_frame();
             }
             if effects.restart() {

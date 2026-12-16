@@ -7,7 +7,7 @@
 //!   than a technical face. Its font file is shipped unchanged (its
 //!   licence reserves the name "Source" for the original) and used at
 //!   weight 430 ([`UI_WEIGHT`]); the bitmap packs are drawn from it at
-//!   build time, at that weight and for Latin text only. Changed so, they
+//!   build time, at that weight for Latin and Cyrillic text. Changed so, they
 //!   are a Modified Version under the licence and may not carry the name:
 //!   their family is **PaperPaw Sans** ([`UI_FAMILY`]). A reading or
 //!   status font chosen as "Source Sans 3" on a device of packs is read

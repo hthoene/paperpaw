@@ -39,6 +39,33 @@ fn reads_for(reader: &mut StoredPatterns<Mem>, words: &[String]) -> u64 {
     reader.reads() - before
 }
 
+/// Run the same workload as the report below. With only a filter these
+/// tables averaged over six and nine reads per word respectively.
+#[test]
+fn common_short_patterns_save_reads_within_the_heap_budget() {
+    for set in shipped() {
+        let (reads_per_word, bytes) = match set.name {
+            "hyphenation" => (5, 8800),
+            "ru" => (7, 15200),
+            _ => continue,
+        };
+        let words = text_words(&set, 300 * 20, 5);
+        let mut reader = StoredPatterns::open(Mem::new(set.table), 0, 8).unwrap();
+        let reads = reads_for(&mut reader, &words);
+        assert!(
+            reads < reads_per_word * words.len() as u64,
+            "{} {reads}",
+            set.name
+        );
+        assert!(
+            reader.heap_bytes() <= bytes,
+            "{} {}",
+            set.name,
+            reader.heap_bytes()
+        );
+    }
+}
+
 #[test]
 fn budget_table() {
     println!(

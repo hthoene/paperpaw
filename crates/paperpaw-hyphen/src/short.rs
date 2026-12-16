@@ -1,24 +1,22 @@
-//! The patterns of one or two letters, kept whole in memory.
+//! A bounded index of one- and two-letter patterns.
 //!
 //! A word asks for every substring of it, and most of the asks that read a
 //! block from the card are for these short keys: each start of the word is a
 //! different letter, so a different block. They are few (545 of 36,709 in
-//! `de`), so the large tables, which have no filter, keep them: the answer to a
-//! key of one or two letters is found here, without a read, whether it is a
-//! pattern or not.
-//!
-//! Heap: a fixed [`BYTES`] (4,096), for any table that keeps them.
+//! `de`). The index covers the first keys in sorted order. The regular
+//! lookup handles the rest when the index fills.
 
 use crate::Points;
 use alloc::vec::Vec;
 
-/// Short patterns kept; a table with more keeps none (the shipped ones that
-/// need it have at most 554).
+/// Maximum number of short patterns kept.
 pub(crate) const MAX_ENTRIES: usize = 640;
 /// Bytes of the set of prefixes that longer patterns start with.
 const PREFIX_BYTES: usize = 256;
 /// The heap taken.
-pub(crate) const BYTES: usize = MAX_ENTRIES * core::mem::size_of::<Entry>() + PREFIX_BYTES;
+pub(crate) const fn bytes_for(entries: usize) -> usize {
+    entries * core::mem::size_of::<Entry>() + PREFIX_BYTES
+}
 
 /// A pattern of one or two letters: the letters (0 for none) and its points
 /// (one byte for one letter, two for two).
@@ -51,9 +49,9 @@ fn bit(letters: [u16; 2]) -> (usize, u8) {
 
 impl Short {
     /// Room for the entries and the prefixes, `None` where the heap has none.
-    pub(crate) fn new() -> Option<Self> {
+    pub(crate) fn new(capacity: usize) -> Option<Self> {
         let mut entries = Vec::new();
-        entries.try_reserve_exact(MAX_ENTRIES).ok()?;
+        entries.try_reserve_exact(capacity).ok()?;
         let mut prefixes = Vec::new();
         prefixes.try_reserve_exact(PREFIX_BYTES).ok()?;
         prefixes.resize(PREFIX_BYTES, 0);
@@ -65,8 +63,8 @@ impl Short {
     }
 
     /// Takes the next pattern of the table (in its order); `false` where
-    /// these cannot be kept: the keys are not sorted text, or there are too
-    /// many.
+    /// the keys are not sorted text. Keep recording longer prefixes even
+    /// after the short entries fill up.
     pub(crate) fn add(&mut self, key: &[u8], points: &[u8]) -> bool {
         let Ok(text) = core::str::from_utf8(key) else {
             return false;
@@ -97,13 +95,15 @@ impl Short {
         let room = &points[..points.len().min(2)];
         stored[..room.len()].copy_from_slice(room);
         let ascending = self.entries.last().is_none_or(|l| l.letters < letters);
-        if !ascending || self.entries.len() == MAX_ENTRIES {
+        if !ascending {
             return false;
         }
-        self.entries.push(Entry {
-            letters,
-            points: stored,
-        });
+        if self.entries.len() < self.entries.capacity() {
+            self.entries.push(Entry {
+                letters,
+                points: stored,
+            });
+        }
         true
     }
 
@@ -133,6 +133,8 @@ impl Short {
                 points[..2].copy_from_slice(&self.entries[i].points);
                 (true, longer)
             }
+            // A key after a full index might have been left on the card.
+            Err(at) if at == self.entries.capacity() => return None,
             Err(_) => (false, longer),
         })
     }

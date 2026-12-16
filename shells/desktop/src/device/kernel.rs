@@ -21,6 +21,9 @@ pub(super) fn build_kernel(
 ) -> Result<Kernel, KernelError> {
     #[cfg(not(all(feature = "native-linked", target_os = "linux", target_arch = "x86_64")))]
     let _ = linked;
+    const HEAP_FREE: fn() -> Option<usize> =
+        || budget::memory_use().map(|memory| memory.heap_free as usize);
+    paperpaw_core::sdk::image::set_heap_free(&HEAP_FREE);
     budget::track(|| {
         // What this kernel's card plugins and linked plugins share.
         #[cfg(not(target_arch = "wasm32"))]

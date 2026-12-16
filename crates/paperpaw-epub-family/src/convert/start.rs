@@ -39,7 +39,7 @@ impl Converter<'_> {
         self.end_node();
         let tag = self.entered(element_name(name)?, &attrs)?;
         let props = if self.hidden == 0 {
-            element_props(&tag, &attrs, &mut self.rules, self.styles)?
+            element_props(&tag, &attrs, &mut self.rules, self.storage, self.styles)?
         } else {
             Props::default()
         };

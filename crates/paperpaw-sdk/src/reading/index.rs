@@ -6,8 +6,8 @@
 
 use alloc::string::String;
 
-use crate::Storage;
 use crate::document::Locator;
+use crate::{Storage, StorageError};
 
 const ENTRY: u64 = 8;
 const SENTINEL: Locator = Locator::new(u32::MAX, u32::MAX);
@@ -34,7 +34,8 @@ impl PageIndex {
     /// The index in the file at `path`, as far as it goes (none yet:
     /// empty).
     pub fn open(storage: &dyn Storage, path: String) -> Self {
-        let entries = storage.size(&path).map_or(0, |size| (size / ENTRY) as u32);
+        let size = storage.size(&path).unwrap_or(0);
+        let entries = (size / ENTRY) as u32;
         let mut index = Self {
             path,
             pages: entries,
@@ -80,12 +81,45 @@ impl PageIndex {
 
     /// Appends page starts; returns `false` if the storage refused.
     pub fn append(&mut self, storage: &dyn Storage, starts: &[Locator]) -> bool {
-        let mut data = alloc::vec::Vec::with_capacity(starts.len() * ENTRY as usize);
+        let mut data = alloc::vec::Vec::new();
+        if self.complete
+            || data
+                .try_reserve_exact(starts.len().saturating_mul(ENTRY as usize))
+                .is_err()
+        {
+            return false;
+        }
         for start in starts {
             data.extend_from_slice(&start.section.to_le_bytes());
             data.extend_from_slice(&start.offset.to_le_bytes());
         }
-        let ok = storage.append(&self.path, &data).is_ok();
+        let mut bytes = data.as_slice();
+        // Also catches a removed or replaced file between callbacks.
+        let at = u64::from(self.pages) * ENTRY;
+        let size = match storage.size(&self.path) {
+            Ok(size) if size / ENTRY == u64::from(self.pages) => size,
+            Err(StorageError::NotFound) if at == 0 => 0,
+            _ => return false,
+        };
+        if size != at {
+            match storage.truncate(&self.path, at) {
+                Ok(()) => {}
+                // Native storage is append-only. Complete the interrupted
+                // record only when it matches the page we just laid out.
+                Err(StorageError::Unsupported) => {
+                    let mut buf = [0; ENTRY as usize];
+                    let tail = &mut buf[..(size - at) as usize];
+                    if storage.read_at(&self.path, at, tail) != Ok(tail.len())
+                        || !bytes.starts_with(tail)
+                    {
+                        return false;
+                    }
+                    bytes = &bytes[tail.len()..];
+                }
+                Err(_) => return false,
+            }
+        }
+        let ok = storage.append(&self.path, bytes).is_ok();
         if ok {
             self.pages += starts.len() as u32;
         }
@@ -133,6 +167,25 @@ impl PageIndex {
 mod tests {
     use super::*;
     use crate::MemoryStorage;
+
+    #[test]
+    fn a_torn_entry_does_not_shift_the_rest_of_the_index() {
+        for n in 1..8 {
+            let storage = MemoryStorage::new();
+            let path = String::from("index.bin");
+            let mut first = PageIndex::open(&storage, path.clone());
+            assert!(first.append(&storage, &[Locator::START]));
+            assert!(storage.append(&path, &[0; 8][..n]).is_ok());
+            let mut again = PageIndex::open(&storage, path.clone());
+            let next = Locator::new(0, 100);
+            assert!(again.append(&storage, &[next]));
+            again.finish(&storage);
+            let reopened = PageIndex::open(&storage, path);
+            assert_eq!(reopened.last(&storage), Some(next));
+            assert_eq!(reopened.pages(), 2);
+            assert!(reopened.is_complete());
+        }
+    }
 
     #[test]
     fn appends_locates_and_completes() {

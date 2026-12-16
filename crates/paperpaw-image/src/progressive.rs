@@ -33,6 +33,35 @@ const PROBE_PIECE: usize = 8 << 10;
 /// Most memory the kept coefficients may take, whatever the device.
 const MAX_COEFFICIENT_BYTES: usize = 8 << 20;
 
+#[cfg(feature = "kernel")]
+static FREE: core::sync::atomic::AtomicPtr<fn() -> Option<usize>> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Install a non-allocating heap query for the linked shell. The decoder
+/// still allocates each buffer fallibly, since free bytes may be scattered.
+#[cfg(feature = "kernel")]
+pub fn set_heap_free(read: &'static fn() -> Option<usize>) {
+    FREE.store(
+        core::ptr::from_ref(read).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
+}
+
+/// Free heap bytes reported by the linked shell, or `None` if unavailable.
+/// Use this hint to choose a smaller working set. A single allocation of
+/// that size can still fail when the heap is fragmented.
+pub fn heap_free() -> Option<usize> {
+    #[cfg(feature = "kernel")]
+    {
+        let read = FREE.load(core::sync::atomic::Ordering::Acquire);
+        // SAFETY: set_heap_free stores only shared references to static
+        // function pointers. The only other value is the initial null.
+        unsafe { read.as_ref() }.and_then(|query| query())
+    }
+    #[cfg(not(feature = "kernel"))]
+    None
+}
+
 /// What the frame header and the segments before the first scan said.
 pub(crate) struct Frame {
     pub width: u32,
@@ -74,8 +103,13 @@ impl Coefficients {
                 slot[z] = Some((row * n + col) as u8);
             }
         }
-        // Only if the headroom is left as well.
-        let headroom = probe_headroom()?;
+        // Avoid allocating a large coefficient plane just to discover
+        // that the second one would consume the decoder's reserve.
+        let headroom = match heap_free() {
+            Some(free) if free < bytes + HEADROOM => return Err(ImageError::OutOfMemory),
+            Some(_) => None,
+            None => Some(probe_headroom()?),
+        };
         let coefficients = Self {
             n,
             kept,
@@ -84,6 +118,10 @@ impl Coefficients {
             nonzero: if n > 1 { zeroed(blocks)? } else { Vec::new() },
         };
         drop(headroom);
+        // Include allocator overhead and concurrent allocations.
+        if heap_free().is_some_and(|free| free < HEADROOM) {
+            return Err(ImageError::OutOfMemory);
+        }
         Ok(coefficients)
     }
 

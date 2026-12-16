@@ -13,11 +13,21 @@ impl Firmware {
     /// so every frame sets them, also the paced ones (`paced.rs`), which
     /// would else show with what the last frame to wait for the panel left.
     pub(super) fn set_waveform(&mut self, refresh: Refresh, mode: RefreshMode) {
-        let experiment = if refresh == Refresh::Fast {
-            fast_waveform(mode, self.kernel.settings())
-        } else {
-            None
-        };
+        let experiment = (refresh == Refresh::Fast)
+            .then(|| {
+                #[cfg(feature = "x4")]
+                if mode == RefreshMode::Partial
+                    && self.reading()
+                    && self.kernel.settings().read(&device::FAST_TURNS)
+                {
+                    use paperpaw_x4::{display, panel, waveform::Direct};
+                    return Some(panel::Experiment::Ssd1677(display::Experiment::Direct(
+                        Direct::new(QUICK_FRAMES, 0),
+                    )));
+                }
+                fast_waveform(mode, self.kernel.settings())
+            })
+            .flatten();
         let _supported = self.panel.set_experiment(experiment);
         self.panel.set_transfer(transfer(self.kernel.settings()));
     }
@@ -29,8 +39,8 @@ impl Firmware {
 /// the panel's own, about 500 ms) and `RefreshMode::Mono` (what a screen with
 /// `ScreenMode::fastest` gets: games, pen strokes; 1 frame in about 100 ms by
 /// default), where the panel's own fast waveform takes 500 ms. They leave
-/// ghosts that the next full refresh clears. Partial refreshes (pages) keep
-/// the panel's own. The numbers are kept in the order the modes have
+/// ghosts that the next full refresh clears. The X4 reader can opt into Quick for page turns
+/// independently of this menu preference. The numbers are kept in the order the modes have
 /// (`waveform::ordered`).
 fn fast_waveform(
     mode: RefreshMode,

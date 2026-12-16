@@ -24,6 +24,7 @@ pub fn paperpaw_zip::Entry::record(&self) -> u32
 pub struct paperpaw_zip::EntryReader<'a>
 impl paperpaw_zip::EntryReader<'_>
 pub fn paperpaw_zip::EntryReader<'_>::chunk(&mut self, &dyn paperpaw_platform::storage::Storage) -> core::result::Result<&[u8], paperpaw_zip::ZipError>
+pub fn paperpaw_zip::EntryReader<'_>::peek(&mut self, &dyn paperpaw_platform::storage::Storage) -> core::result::Result<&[u8], paperpaw_zip::ZipError>
 pub fn paperpaw_zip::EntryReader<'_>::read(&mut self, &dyn paperpaw_platform::storage::Storage, &mut [u8]) -> core::result::Result<usize, paperpaw_zip::ZipError>
 impl core::fmt::Debug for paperpaw_zip::EntryReader<'_>
 pub fn paperpaw_zip::EntryReader<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result

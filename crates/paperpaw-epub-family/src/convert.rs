@@ -173,6 +173,8 @@ pub(crate) enum Source<'a> {
     Zip {
         archive: &'a ZipArchive,
         entry: &'a Entry,
+        /// Same XHTML, inflated separately when the decoder and styles do not fit together.
+        staged: Option<&'a str>,
     },
     /// An HTML file in storage. `<script>` and `<style>` hold raw text,
     /// elements may be left open, and only the reading matter is shown:
@@ -1107,6 +1109,13 @@ impl Converter<'_> {
         self.kind = BlockKind::Paragraph;
         self.continues = false;
         self.space = false;
+        self.space_origin = None;
+        // Between blocks there is usually no live text node. Reuse the
+        // table but release its paths before the next paragraph.
+        if self.node.is_none() && self.origin.is_none() {
+            self.node_paths.list.clear();
+            self.node_paths.compact_at = 0;
+        }
         Ok(())
     }
 
@@ -1216,35 +1225,24 @@ impl Converter<'_> {
             let (margin, padding) = (self.margin.take(), self.padding.take());
             css::sum(margin, padding).unwrap_or(NO_SPACE)
         };
-        // One entry of the index, and the record's room in `out`, asked for
-        // before anything of them is written: a refusal leaves both whole.
-        fallible::reserve(&mut self.index, INDEX as usize)?;
-        fallible::reserve(
-            &mut self.out,
-            usize::from(HEADER as u8)
-                + len.min(FLUSH)
-                + (self.runs.len() + self.inline_langs.len()) * RUN
-                + table,
-        )?;
+        // Runs are in text order. A continued block can end inside a run.
+        let runs = self.runs.partition_point(|run| (run.start as usize) < len);
+        let styles = runs * RUN + self.inline_langs.len() * 4;
+        // The index holds a whole number of entries. Reserve the record
+        // before writing either file, excluding text sent straight to storage.
+        let direct = self.out.len() + HEADER as usize + len > FLUSH;
+        let buffered = if direct { 0 } else { len };
+        fallible::reserve_exact(&mut self.out, HEADER as usize + buffered + styles + table)?;
         self.push_index_entry((indent, space), lang, dir, table as u8);
         if self.index.len() >= FLUSH_SMALL {
             self.write_index();
         }
-        let mut runs: Vec<Run> = Vec::new();
-        fallible::reserve(&mut runs, self.runs.len())?;
-        runs.extend(
-            self.runs
-                .iter()
-                .filter(|run| (run.start as usize) < len)
-                .map(|run| Run::new(run.start, run.end.min(len as u32), run.style)),
-        );
         let align = self.align.unwrap_or_default();
         self.out
             .extend_from_slice(&[kind, level, flags, align.bits()]);
         self.out.extend_from_slice(&(len as u16).to_le_bytes());
-        self.out
-            .extend_from_slice(&(runs.len() as u16).to_le_bytes());
-        if self.out.len() + len > FLUSH {
+        self.out.extend_from_slice(&(runs as u16).to_le_bytes());
+        if direct {
             // Long blocks go straight to storage instead of growing `out`.
             self.write_out();
             let failed = self.append(&self.paths.text, &self.text.as_bytes()[..len]);
@@ -1252,17 +1250,17 @@ impl Converter<'_> {
         } else {
             self.out.extend_from_slice(&self.text.as_bytes()[..len]);
         }
-        for run in &runs {
+        for run in &self.runs[..runs] {
             self.out
                 .extend_from_slice(&(run.start as u16).to_le_bytes());
-            self.out.extend_from_slice(&(run.end as u16).to_le_bytes());
+            let end = run.end.min(len as u32);
+            self.out.extend_from_slice(&(end as u16).to_le_bytes());
             self.out.extend_from_slice(&run.style.bits().to_le_bytes());
         }
         for lang in &self.inline_langs {
             self.out.extend_from_slice(&lang.to_bits().to_le_bytes());
         }
-        self.length +=
-            HEADER + len as u32 + (runs.len() * RUN) as u32 + (self.inline_langs.len() as u32) * 4;
+        self.length += HEADER + len as u32 + styles as u32;
         self.write_row_data(table);
         self.drop_front(len);
         Ok(())

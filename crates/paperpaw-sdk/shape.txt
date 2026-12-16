@@ -2737,6 +2737,7 @@ struct paperpaw_sdk::native::callbacks::FrameRect { x: i32, y: i32, width: u32, 
 struct paperpaw_sdk::native::canvas::Canvas<'cb> { host: &'cb paperpaw_sdk::native::binding::Host<'cb>, frame: paperpaw_sdk::native::callbacks::FrameRect, _clip: paperpaw_sdk::native::callbacks::FrameRect }
 struct paperpaw_sdk::native::canvas::clip::ClipGuard<'a, 'cb> { canvas: &'a mut paperpaw_sdk::native::canvas::Canvas<'cb>, previous: paperpaw_sdk::native::callbacks::FrameRect, restored: bool }
 struct paperpaw_sdk::native::canvas::describe::PartFlags(0: u32)
+struct paperpaw_sdk::native::canvas::mask::Mask(0: paperpaw_graphics::framebuffer::Framebuffer)
 struct paperpaw_sdk::native::commands::CommandSender<'cb, 'buf> { host: &'cb paperpaw_sdk::native::binding::Host<'cb>, scratch: &'buf mut [u8] }
 struct paperpaw_sdk::native::commands::device::FirmwareOptions<'a> { allow_older: bool, foreign: bool, key: core::option::Option<&'a [u8; 32]> }
 struct paperpaw_sdk::native::commands::evidence::Evidence<'a> { author: core::option::Option<&'a [u8; 32]>, recovery: core::option::Option<&'a [u8; 32]>, sha256: core::option::Option<&'a [u8; 32]>, rotations: &'a [paperpaw_sdk::native::commands::evidence::Rotation<'a>], from_catalog: bool }

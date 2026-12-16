@@ -986,6 +986,29 @@ functions keep their behavior. Readers using `PageType` and
 selection. Their page indexes must use the current layout key;
 `layout::VERSION` is a cache revision, separate from the native plugin
 interface.
+For a background page count, `layout::measure_page` uses the same layout
+context and page height. It returns the start and end locators, or `None`
+at the end of the document. Ordinary lines need no paint data. Pass
+`native::work::should_yield` to let a linked host request a pause when an
+input arrives. On `DocumentError::NotReady` leave the index untouched and
+retry the same start later. Hosts without a shared input hint return
+`false`. Keep each callback bounded even on those hosts.
+
+A linked reader can use `native::canvas::Mask::prepare` during idle
+work to cache black text on a white one-bit background. Use the same
+layout, origin, faces and contrast at paint time. The callback receives
+an exclusive bottom row. Draw the background and highlights live, then
+call `Mask::paint` and draw any remaining rows normally. The mask is
+optional. Separately loaded plugins get `None`, and an incompatible
+canvas returns zero rows. Never cache picture handles or overlays in it.
+
+For a compressed image, `zip::EntryReader::peek` returns the next
+chunk without consuming it. Inspect the header before choosing a decoder.
+Continue with the same reader and read to EOF to verify the checksum.
+A linked host may report free bytes through `image::heap_free`. Use this
+to choose between streaming and staging a compressed chapter. Keep
+allocations fallible even when the reported space looks sufficient.
+
 `PageType::patterns` gives the patterns of the page's language with the
 letters the reader keeps before and after a hyphen (`HYPHEN_MIN_LEFT`,
 `HYPHEN_MIN_RIGHT`; 0: the table's own, see

@@ -570,6 +570,7 @@ pub use paperpaw_sdk::image::PngWriter
 pub use paperpaw_sdk::image::Source
 pub use paperpaw_sdk::image::decode
 pub use paperpaw_sdk::image::dimensions
+pub use paperpaw_sdk::image::heap_free
 pub use paperpaw_sdk::image::luma
 pub use paperpaw_sdk::image::over_white
 pub fn paperpaw_sdk::image::gray_from_file(&dyn paperpaw_platform::storage::Storage, &str, &str, paperpaw_image::Fit) -> core::option::Option<paperpaw_document::ImageRef>
@@ -867,6 +868,10 @@ pub fn paperpaw_sdk::native::canvas::ClipGuard<'_, '_>::drop(&mut self)
 impl<'cb> core::ops::deref::Deref for paperpaw_sdk::native::canvas::ClipGuard<'_, 'cb>
 pub type paperpaw_sdk::native::canvas::ClipGuard<'_, 'cb>::Target = paperpaw_sdk::native::canvas::Canvas<'cb>
 pub fn paperpaw_sdk::native::canvas::ClipGuard<'_, 'cb>::deref(&self) -> &Self::Target
+pub struct paperpaw_sdk::native::canvas::Mask(_)
+impl paperpaw_sdk::native::canvas::Mask
+pub fn paperpaw_sdk::native::canvas::Mask::paint(&self, &paperpaw_sdk::native::canvas::Canvas<'_>) -> i32
+pub fn paperpaw_sdk::native::canvas::Mask::prepare(&paperpaw_sdk::native::Host<'_>, u16, u16, impl core::ops::function::FnMut(&paperpaw_sdk::native::canvas::Canvas<'_>, i32) -> core::result::Result<(), paperpaw_sdk::native::Error>) -> core::option::Option<Self>
 pub struct paperpaw_sdk::native::canvas::PartFlags(_)
 impl paperpaw_sdk::native::canvas::PartFlags
 pub const paperpaw_sdk::native::canvas::PartFlags::DISABLED: Self
@@ -5534,6 +5539,7 @@ pub const paperpaw_sdk::native::work::RETRY_MOST_MS: u32
 pub const paperpaw_sdk::native::work::SPAN_MAX_MS: u32
 pub const paperpaw_sdk::native::work::STATE_MAX_ROWS: usize
 pub const fn paperpaw_sdk::native::work::retry_delay_ms(u32, u8) -> u32
+pub fn paperpaw_sdk::native::work::should_yield() -> bool
 #[non_exhaustive] pub enum paperpaw_sdk::native::Author
 pub paperpaw_sdk::native::Author::Known
 pub paperpaw_sdk::native::Author::New

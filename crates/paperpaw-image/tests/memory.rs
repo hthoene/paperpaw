@@ -192,6 +192,30 @@ fn huge_progressive_jpegs_are_refused_before_taking_memory() {
     }
 }
 
+#[cfg(feature = "kernel")]
+#[test]
+fn reported_space_keeps_the_same_picture_without_a_temporary_reserve() {
+    thread_local! {
+        static FREE: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+    const READ: fn() -> Option<usize> = || FREE.with(Cell::get);
+    paperpaw_image::set_heap_free(&READ);
+
+    let data = Jpeg::new(192, 192, &[(1, 1)], 1, true).progressive();
+    let decode = || measure(Format::Jpeg, &data, SCREEN, false);
+    let (result, reference, probed, _) = decode();
+    result.unwrap();
+    FREE.set(Some(256 * KIB));
+    let (result, shown, reported, _) = decode();
+    result.unwrap();
+    assert_eq!(reference.pixels, shown.pixels);
+    assert!(reported + 32 * KIB < probed, "{reported} vs {probed}");
+
+    FREE.set(Some(48 * KIB));
+    assert_eq!(decode().0, Err(ImageError::OutOfMemory));
+    FREE.set(None);
+}
+
 #[test]
 fn progressive_coefficients_stay_within_their_limit() {
     // 4000 × 4000 decoded whole: more coefficients than the decoder may

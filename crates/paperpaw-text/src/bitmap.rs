@@ -1336,6 +1336,59 @@ mod tests {
     }
 
     #[test]
+    fn one_bit_letters_match_the_coverage_path_with_clipping_and_collisions() {
+        use crate::{Font, GlyphCache, TextStyle, ToneCurve, draw_text};
+        use paperpaw_graphics::Framebuffer;
+        use paperpaw_platform::{Color, PixelFormat, Rect};
+
+        let mut builder = PackBuilder::new();
+        builder.compact();
+        builder.add_strike(
+            20.0,
+            LineMetrics::fallback(20.0),
+            alloc::vec![
+                ('a', noisy(16, 24, 11)),
+                ('б', noisy(9, 15, 17)),
+                ('Ж', noisy(17, 15, 23)),
+                ('!', noisy(1, 12, 49)),
+                ('я', noisy(13, 25, 53)),
+            ],
+        );
+        let font = Font::Bitmap(BitmapFont::new(builder.build()).unwrap());
+        let mut cached = GlyphCache::new(12 * 1024);
+        let mut plain = GlyphCache::new(0);
+        for (inverted, level) in [(false, 128), (true, 228), (true, 1)] {
+            for dx in -14..16 {
+                let draw = |cache: &mut GlyphCache| {
+                    let mut frame = Framebuffer::banded(113, 48, 21, PixelFormat::Mono1).unwrap();
+                    frame.set_top(9);
+                    frame.set_inverted(inverted);
+                    frame.set_mono_coverage(level);
+                    frame.canvas().clear(Color::WHITE);
+                    let style = TextStyle::new(&font, 0, 20.0, Color::BLACK)
+                        .curve(ToneCurve::contrast(dx % 3));
+                    let width = draw_text(
+                        &mut frame
+                            .canvas()
+                            .clipped(Rect::new(3, 10, 104, 22))
+                            .offset(i32::from(dx), -1),
+                        cache,
+                        &style,
+                        0.25,
+                        32,
+                        "aa!бЖябаa",
+                    );
+                    (width, frame.into_data())
+                };
+                assert_eq!(draw(&mut cached), draw(&mut plain), "offset {dx}");
+            }
+        }
+        assert!(cached.bytes() > 0 && cached.bytes() <= cached.capacity());
+        cached.trim(0);
+        assert_eq!(cached.bytes(), 0);
+    }
+
+    #[test]
     fn a_compact_pack_gives_every_pixel_of_the_plain_one() {
         let metrics = LineMetrics::fallback(20.0);
         let strike = |sizes: &[(char, u16, u16)]| -> Vec<(char, Glyph)> {

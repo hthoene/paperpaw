@@ -113,7 +113,7 @@ proptest! {
     #[test]
     fn values_stay_within_their_bounds(css in stylesheet()) {
         let rules = whole(&css);
-        for (_, props) in &rules.rules {
+        for (_, props) in rules.entries() {
             prop_assert!(props.indent.is_none_or(|i| (-MAX_INDENT as i16..=MAX_INDENT as i16).contains(&i)));
             for space in [props.margin_top, props.margin_bottom, props.padding_top, props.padding_bottom] {
                 prop_assert!(space.is_none_or(|s| s <= MAX_SPACE as u16));
@@ -149,7 +149,7 @@ proptest! {
     fn rules_survive_the_cache(css in stylesheet()) {
         let rules = whole(&css);
         let copy = Rules::decode(&rules.encode());
-        prop_assert_eq!(&copy.rules, &rules.rules);
+        prop_assert_eq!(copy.entries(), rules.entries());
         prop_assert_eq!(&copy.families, &rules.families);
     }
 }
@@ -179,9 +179,37 @@ fn family_names_with_line_breaks_survive_the_cache() {
 #[test]
 fn small_capitals_survive_the_cache() {
     let rules = whole(".sc { font-variant: small-caps }");
-    assert_eq!(rules.rules[0].1.small_caps, Some(true));
+    assert_eq!(rules.props("p", "sc").small_caps, Some(true));
     let copy = Rules::decode(&rules.encode());
-    assert_eq!(copy.rules, rules.rules);
+    assert_eq!(copy.entries(), rules.entries());
+}
+
+#[test]
+fn cached_rules_share_the_input_and_keep_class_case() {
+    let text = String::from("@family\tСемья\nP.Ёж\tb1\r\n.bad.class\ti1\np\tb0\n");
+    let buffer = text.as_ptr();
+    let rules = Rules::try_decode(text).unwrap();
+    assert_eq!(rules.text.as_ptr(), buffer);
+    assert!(core::mem::size_of::<Rule>() <= 8);
+    assert_eq!(rules.families, ["Семья"]);
+    assert_eq!(rules.props("p", "other Ёж").bold, Some(true));
+    assert_eq!(rules.props("p", "ёж").bold, Some(false));
+    assert_eq!(rules.entries().len(), 2);
+}
+
+#[test]
+fn appended_rules_do_not_join_an_unterminated_cache_line() {
+    let mut rules = Rules::decode(".класс\ti1");
+    assert_eq!(rules.props_remembered("p", "класс").italic, Some(true));
+    rules.add_own(".класс { font-style: normal }");
+    Parser::new("").unwrap().feed(
+        "P.класс { font-style: italic; font-weight: bold }",
+        &mut rules,
+    );
+    let styled = rules.props_remembered("p", "класс");
+    assert_eq!((styled.italic, styled.bold), (Some(false), Some(true)));
+    assert_eq!(rules.props("span", "класс").bold, None);
+    assert_eq!(rules.entries()[0].1.italic, Some(true));
 }
 
 #[test]

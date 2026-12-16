@@ -107,3 +107,31 @@ fn a_turn_past_the_last_page_stays_on_it() {
     // A layout that failed does not keep the reader on the page: the draw says why.
     assert!(matches!(onto(Err(Error::NoMemory)), Onto::Unlaid));
 }
+
+#[test]
+fn the_preview_is_keyed_by_the_requested_position_even_before_the_first_block() {
+    let key = LayoutKey {
+        reading: Reading::new(7, 120, 100, 4, 4, true),
+        display: (480, 800, 220),
+        filtered: 0,
+    };
+    let from = (25, 1001);
+    let page = Page::new(
+        Locator::new(26, 8),
+        Locator::new(26, 876),
+        Vec::new(),
+        Vec::new(),
+    );
+    let preview = Ahead {
+        from,
+        requested: (26, 0),
+        chapter: None,
+        ink: None,
+        key,
+        page,
+    };
+    assert!(preview.matches(from, (26, 0), key));
+    assert!(!preview.matches(from, (26, 8), key));
+    assert!(!preview.matches((25, 900), (26, 0), key));
+    assert!(!preview.matches(from, (26, 0), LayoutKey { filtered: 1, ..key }));
+}

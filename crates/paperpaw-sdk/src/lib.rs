@@ -543,7 +543,7 @@ pub mod layout {
     pub use paperpaw_layout::{
         BookStyles, Face, Hyphenate, LayoutContext, LayoutOptions, LineBidi, LineRun, Page,
         PageImage, PageLine, PageNote, PageRule, PieceStarts, ScriptOptions, Style, Typesetter,
-        VERSION, layout_page, line_start,
+        VERSION, layout_page, line_start, measure_page,
     };
     /// Lines broken as the layout breaks them (see `paperpaw-text`): for
     /// laying out text of one's own the way pages are, e.g. a note.
@@ -558,6 +558,9 @@ pub mod xml {
 /// Streaming JPEG, PNG and GIF decoding to gray or colour (see
 /// `paperpaw-image`).
 pub mod image {
+    pub use paperpaw_image::heap_free;
+    #[cfg(feature = "kernel")]
+    pub use paperpaw_image::set_heap_free;
     pub use paperpaw_image::{
         AlphaFile, AlphaWriter, ColorFile, ColorWriter, Decoded, Downscaler, Fit, Format, GrayFile,
         GrayWriter, ImageError, ImageFile, ImageSink, PngWriter, Source, decode, dimensions, luma,

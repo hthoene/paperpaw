@@ -63,6 +63,57 @@ const _: () = {
 #[cfg(target_arch = "riscv32")]
 const OWNER_BUDGET: usize = 224;
 
+/// Prepare a monochrome text layer through the regular canvas slots of
+/// this shell. A separately loaded plugin cannot reach this Rust link.
+impl<S: Services + 'static> super::Context<S> {
+    /// Enable previews for callbacks of this services type.
+    #[doc(hidden)]
+    pub fn enable_masks() {
+        use paperpaw_sdk::native::canvas::{MaskHost, install_mask_host};
+        // SAFETY: the SDK checks for the exact shared host table before
+        // passing its context. Both operations borrow it synchronously.
+        unsafe {
+            install_mask_host(&MaskHost {
+                table: SharedTable::<S>::TABLE,
+                render: Self::render_mask,
+                paint: Self::paint_mask,
+            });
+        }
+    }
+
+    unsafe fn render_mask(
+        ctx: *mut core::ffi::c_void,
+        frame: &mut paperpaw_graphics::Framebuffer,
+        call: &mut dyn FnMut(),
+    ) -> bool {
+        // SAFETY: the matching table takes a pinned Context<S> for every
+        // canvas operation. scope clears the loan also on unwinding.
+        let context = unsafe { &*ctx.cast::<Self>() };
+        let Ok(level) = context
+            .environment
+            .with_frame(|f| crate::mono_coverage(f.settings()))
+        else {
+            return false;
+        };
+        frame.set_mono_coverage(level);
+        // SAFETY: as for dispatch_draw, the owner pins this field.
+        let scope = unsafe { core::pin::Pin::new_unchecked(&context.canvas) };
+        scope.scope(&mut frame.canvas(), call).is_ok()
+    }
+
+    unsafe fn paint_mask(
+        ctx: *mut core::ffi::c_void,
+        frame: &paperpaw_graphics::Framebuffer,
+    ) -> bool {
+        // SAFETY: same matching table and live callback as render_mask.
+        let context = unsafe { &*ctx.cast::<Self>() };
+        context
+            .canvas
+            .with_canvas(|canvas| canvas.overlay_ink(frame))
+            .unwrap_or(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -610,6 +610,8 @@ fn prepare() -> Ready {
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: RECLAIMED_SIZE);
     // Plugins choose internal RAM or PSRAM for their data (ADR 0030).
     paperpaw_sdk::memory::set_placer(native::api::alloc_in);
+    const HEAP_FREE: fn() -> Option<usize> = || Some(esp_alloc::HEAP.free());
+    paperpaw_sdk::image::set_heap_free(&HEAP_FREE);
     esp_println::logger::init_logger_from_env();
     stack::report_band();
     // The test image says what the run before ended with, and starts counting.

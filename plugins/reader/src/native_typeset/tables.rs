@@ -16,8 +16,8 @@
 //! (fonts do not kern ideographs, kana and Hangul: [`kerns`]; or all numbers are
 //! in use) have their widths kept in a small table of exact entries (the whole key is compared; a new entry
 //! takes the place of one of the two it may be in), made at the first such
-//! character. Memory: about 2.5 KiB made at once, 1.5 KiB for each font and size
-//! (a context) at its first ask (up to four: about 8 KiB), and 2 KiB more for a
+//! character. Memory: about 3.5 KiB made at once, 1.5 KiB for each font and size
+//! (a context) at its first ask (up to four: about 9.5 KiB), and 2 KiB more for a
 //! book of such characters.
 use super::Role;
 use alloc::{rc::Rc, vec::Vec};
@@ -35,11 +35,10 @@ const CONTEXTS: usize = 4;
 /// every page. Letters without a number have their widths kept in the table of
 /// the others and are set without kerning.
 const STALE: u32 = 3_000;
-/// Entries of the table of kerned pairs (a power of two, 4 bytes each): sets of
-/// two, a pair is in either entry of its set (a page of English has about a
-/// hundred and fifty kerned pairs, and one entry for each lost a third of them
-/// to others at every page; the same 1,024 bytes as before).
-const KERNED: usize = 256;
+/// Two slots per set, four bytes per entry. Cyrillic text can have
+/// enough distinct kerned pairs to keep evicting them in a 1 KiB table.
+/// The number of entries must be a power of two.
+const KERNED: usize = 512;
 /// The pairs of one context, as bits.
 const PAIR_BYTES: usize = ALPHABET * ALPHABET / 8;
 /// Entries of the table of the characters after the alphabet (a power of two,
@@ -336,7 +335,8 @@ fn extra_slot(key: u64) -> usize {
 
 /// The first of the two entries of a pair's set in the table of kerned pairs.
 const fn slot(key: u32) -> usize {
-    (key.wrapping_mul(0x9E37_79B1) >> 20) as usize & (KERNED - 2)
+    let index = key.wrapping_mul(0x9E37_79B1) >> (u32::BITS - KERNED.ilog2());
+    index as usize & !1
 }
 
 /// A kerning in sixty-fourths of a pixel, as the table keeps it.
