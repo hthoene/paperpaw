@@ -11,6 +11,10 @@ authors.workspace = true
 categories = ["no-std", "multimedia::images"]
 keywords = ["jpeg", "png", "e-ink", "no-std"]
 
+[features]
+# A linked shell can report its current heap budget to the decoder.
+kernel = []
+
 [dependencies]
 paperpaw-platform.workspace = true
 # An exact version: its decompressor lies inside types that cross

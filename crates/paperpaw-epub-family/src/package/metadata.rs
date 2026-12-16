@@ -10,7 +10,7 @@ use paperpaw_sdk::xml::{Attrs, Token, decode, local_name};
 use paperpaw_sdk::zip::ZipArchive;
 
 use super::{
-    MAX_AUTHORS, MAX_SPINE, MAX_SUBJECTS, Opf, capture, keep, own, plain_text, tokenize, value,
+    BATCH, MAX_AUTHORS, MAX_SUBJECTS, Opf, capture, keep, own, plain_text, tokenize, value,
 };
 use crate::fallible;
 
@@ -20,8 +20,12 @@ pub(super) fn read_metadata(
     storage: &dyn Storage,
     archive: &ZipArchive,
     opf_path: &str,
+    skip: usize,
 ) -> Result<Opf, DocumentError> {
-    let mut reader = Reader::default();
+    let mut reader = Reader {
+        skip,
+        ..Reader::default()
+    };
     tokenize(storage, archive, opf_path, &mut |token| match token {
         Token::Start {
             name,
@@ -37,6 +41,9 @@ pub(super) fn read_metadata(
         Token::End { name } => reader.end(local_name(name)),
         _ => {}
     })?;
+    if reader.references > skip && reader.spine_ids.is_empty() && !reader.out_of_memory {
+        return Err(paperpaw_sdk::StorageError::TooLarge.into());
+    }
     if reader.out_of_memory {
         return Err(DocumentError::OutOfMemory);
     }
@@ -48,10 +55,12 @@ pub(super) fn read_metadata(
         identifier,
         ..
     } = reader;
-    paperpaw_sdk::sort::sort(&mut spine_ids);
+    paperpaw_sdk::sort::sort_unstable(&mut spine_ids);
     Ok(Opf {
         metadata,
         spine_ids,
+        names: reader.names,
+        references: reader.references,
         ncx_id,
         cover_id,
         identifier,
@@ -62,8 +71,10 @@ pub(super) fn read_metadata(
 #[derive(Default)]
 struct Reader {
     metadata: Metadata,
-    /// The spine's ids, hashed: 8 bytes each.
-    spine_ids: Vec<(u64, u32)>,
+    skip: usize,
+    references: usize,
+    spine_ids: Vec<(u64, u32, u32)>,
+    names: String,
     ncx_id: Option<u64>,
     /// EPUB 2 names the cover's manifest item in `<meta name="cover">`.
     cover_id: Option<u64>,
@@ -107,14 +118,25 @@ impl Reader {
                 }
             }
             "meta" => self.meta(attrs, self_closing),
-            "itemref" if self.spine_ids.len() < MAX_SPINE => {
-                if let Some(id) = attrs.get("idref") {
-                    let position = self.spine_ids.len() as u32;
-                    match self.spine_ids.try_reserve(1) {
-                        Ok(()) => self.spine_ids.push((fnv1a64(id.as_bytes()), position)),
-                        Err(_) => self.out_of_memory = true,
-                    }
+            "itemref" => {
+                let Some(id) = attrs.get("idref") else { return };
+                self.references += 1;
+                // Keep one contiguous batch. A long id can close it early.
+                if self.references != self.skip + self.spine_ids.len() + 1
+                    || self.spine_ids.len() == BATCH
+                    || self.names.len() + id.len() + 1 > 8192
+                {
+                    return;
                 }
+                let position = self.spine_ids.len() as u32;
+                let start = self.names.len() as u32;
+                self.out_of_memory |= fallible::push_str(&mut self.names, &id).is_err()
+                    || fallible::push_char(&mut self.names, '\0').is_err()
+                    || fallible::push(
+                        &mut self.spine_ids,
+                        (fnv1a64(id.as_bytes()), position, start),
+                    )
+                    .is_err();
             }
             _ => {}
         }

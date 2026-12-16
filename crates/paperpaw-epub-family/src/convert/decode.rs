@@ -155,38 +155,22 @@ pub(crate) fn decode_entry(
             color,
         );
     }
-    // A picture that would hold a window beside the reader's goes through a
-    // file of its own, one at a time (#316: a 1600 x 1000 PNG in a deflated
-    // entry peaked at 260 KiB, 214 KiB so). Otherwise a reader that finds no
-    // memory ends it here: the copy below asks for the same and would be
-    // refused again, after two writes to the card (its file made and
-    // removed) on every try (#250).
-    if !through_file(storage, archive, entry) {
+    // Peek once. Both the direct decoder and the scratch copy need the
+    // same first chunk, which may be the entire picture.
+    let mut reader = archive.reader(storage, entry).map_err(error)?;
+    if !through_file(reader.peek(storage).map_err(error)?, entry.size) {
         let streamed = {
-            let reader = archive.reader(storage, entry).map_err(error)?;
             let mut source = EntrySource { storage, reader };
             decode_source(storage, &mut source, cache, fit, color)
         };
         if streamed != Err(paperpaw_sdk::image::ImageError::OutOfMemory) {
             return streamed.map_err(image_error);
         }
+        reader = archive.reader(storage, entry).map_err(error)?;
     }
-    let temp = alloc::format!("{dir}/image.tmp");
-    storage.write(&temp, &[])?;
-    let mut failed = None;
-    let copied = archive.stream(storage, entry, &mut |chunk| {
-        failed = storage.append(&temp, chunk).err();
-        failed.is_none()
-    });
-    let result = match (copied, failed) {
-        (Err(e), _) => Err(error(e)),
-        (Ok(()), Some(e)) => Err(DocumentError::Storage(e)),
-        (Ok(()), None) => decode_range(storage, &temp, 0, u64::from(entry.size), cache, fit, color),
-    };
-    // On every way out: a copy that found no memory left an empty file
-    // behind (#250).
-    let _ = storage.remove(&temp);
-    result
+    crate::package::inflated(storage, reader, entry.size, dir, "image.tmp", |temp| {
+        decode_range(storage, temp, 0, u64::from(entry.size), cache, fit, color)
+    })
 }
 
 /// The deflate history: a picture's data this long fits one window.
@@ -210,22 +194,13 @@ fn png_data(head: &[u8]) -> Option<u64> {
     Some(height.saturating_mul(row))
 }
 
-/// Whether the deflated `entry` is to be copied to a file before it is
-/// decoded: a picture that holds a window of its own (a PNG of more than
-/// 32 KiB of rows) or a long JPEG would hold the reader's beside it, 46 KiB
-/// more. Its first bytes are inflated to tell, then the reader's window is
-/// given back.
-fn through_file(storage: &dyn Storage, archive: &ZipArchive, entry: &Entry) -> bool {
-    let mut through = false;
-    let _ = archive.stream(storage, entry, &mut |head| {
-        through = if head.starts_with(b"\x89PNG\r\n\x1a\n") {
-            png_data(head).is_none_or(|data| data > HISTORY)
-        } else {
-            head.starts_with(&[0xff, 0xd8]) && u64::from(entry.size) > HISTORY
-        };
-        false
-    });
-    through
+/// Avoid holding a second 32 KiB history next to the ZIP window.
+fn through_file(head: &[u8], size: u32) -> bool {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        png_data(head).is_none_or(|data| data > HISTORY)
+    } else {
+        head.starts_with(&[0xff, 0xd8]) && u64::from(size) > HISTORY
+    }
 }
 
 /// Decodes the image file `file` into the cache file `cache`, in colour

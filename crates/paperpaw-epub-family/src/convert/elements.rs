@@ -41,6 +41,7 @@ pub(super) fn element_props(
     tag: &str,
     attrs: &paperpaw_sdk::xml::Attrs<'_>,
     rules: &mut Rules,
+    storage: &dyn paperpaw_sdk::Storage,
     styles: bool,
 ) -> Result<Props, DocumentError> {
     let get = |name: &str| attrs.try_get(name).map_err(|_| crate::fallible::OOM);
@@ -65,7 +66,7 @@ pub(super) fn element_props(
         props.list_style = super::lists::type_attribute(&value);
     }
     let classes = get("class")?.unwrap_or_default();
-    props.apply(&rules.props_remembered(tag, &classes));
+    props.apply(&rules.lookup(storage, tag, &classes)?);
     if let Some(value) = get("align")? {
         props.set_align(&value);
     }

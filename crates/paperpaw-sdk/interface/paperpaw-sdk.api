@@ -570,6 +570,7 @@ pub use paperpaw_sdk::image::PngWriter
 pub use paperpaw_sdk::image::Source
 pub use paperpaw_sdk::image::decode
 pub use paperpaw_sdk::image::dimensions
+pub use paperpaw_sdk::image::heap_free
 pub use paperpaw_sdk::image::luma
 pub use paperpaw_sdk::image::over_white
 pub fn paperpaw_sdk::image::gray_from_file(&dyn paperpaw_platform::storage::Storage, &str, &str, paperpaw_image::Fit) -> core::option::Option<paperpaw_document::ImageRef>

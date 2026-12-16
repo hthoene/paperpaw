@@ -16,7 +16,7 @@ use crate::cached;
 use crate::convert::{self, CachePaths, INDEX};
 use crate::fallible;
 use crate::obfuscation;
-use crate::package::{self, Chapter};
+use crate::package::{self, Spine};
 
 /// Largest embedded font read.
 const MAX_FONT: u64 = 16 * 1024 * 1024;
@@ -61,15 +61,15 @@ enum Held {
 /// An open EPUB. The package is read once into the cache, when the book is
 /// first read (its contents, stylesheets or a chapter wanted): opened only
 /// for its details (the library's walk), nothing is written. Chapters are
-/// converted on first use and read from the cache afterwards. In memory:
-/// 8 bytes per archive entry and 12 per chapter.
+/// converted on first use and read from the cache afterwards. Large
+/// directories and spines keep only bounded indexes in memory.
 #[derive(Debug)]
 pub struct EpubDocument {
     archive: LazyArchive,
     /// The spine: archive record and uncompressed size per chapter.
-    spine: Vec<Chapter>,
-    /// Length of each converted chapter's text, once known.
-    lengths: Vec<Cell<u32>>,
+    spine: Spine,
+    /// Recent conversion lengths, tagged with the section they belong to.
+    lengths: Vec<Cell<(u32, u32)>>,
     metadata: Metadata,
     /// Entries of the contents, once the package is in the cache.
     toc_len: Cell<u32>,
@@ -573,7 +573,7 @@ impl EpubDocument {
                 && package::stamped(storage, &cache, &book) =>
             {
                 (
-                    package::read(storage, archive.get(storage)?)?,
+                    package::read(storage, archive.get(storage)?, &cache)?,
                     Held::Stamped,
                 )
             }
@@ -589,7 +589,10 @@ impl EpubDocument {
                     Err(e) if left_in(storage, &cache) => Held::Uncleared(e),
                     Err(_) => Held::Nothing,
                 };
-                (package::read(storage, archive.get(storage)?)?, state)
+                (
+                    package::read(storage, archive.get(storage)?, &cache)?,
+                    state,
+                )
             }
         };
         let styled = OnceCell::new();
@@ -604,10 +607,9 @@ impl EpubDocument {
             )?);
         }
         let mut lengths = Vec::new();
-        lengths
-            .try_reserve_exact(package.spine.len())
-            .map_err(|_| DocumentError::OutOfMemory)?;
-        lengths.resize_with(package.spine.len(), || Cell::new(UNKNOWN));
+        let slots = package.spine.len().min(128);
+        fallible::reserve_exact(&mut lengths, slots)?;
+        lengths.resize_with(slots, || Cell::new((0, UNKNOWN)));
         Ok(EpubDocument {
             lengths,
             spine: package.spine,
@@ -692,7 +694,13 @@ impl EpubDocument {
     }
 
     fn length(&self, section: u32) -> Option<u32> {
-        let length = self.lengths.get(section as usize)?.get();
+        let (stored, length) = self
+            .lengths
+            .get(section as usize % self.lengths.len())?
+            .get();
+        if stored != section {
+            return None;
+        }
         (length != UNKNOWN && length != FAILED).then_some(length)
     }
 
@@ -703,25 +711,25 @@ impl EpubDocument {
         storage: &dyn Storage,
         section: u32,
     ) -> Result<(CachePaths, u32, u32), DocumentError> {
-        let (Some(chapter), Some(slot)) = (
-            self.spine.get(section as usize),
-            self.lengths.get(section as usize),
-        ) else {
+        if section as usize >= self.spine.len() {
             return Err(DocumentError::Malformed(Cow::Borrowed("no such chapter")));
-        };
+        }
         self.built(storage)?;
+        let slot = &self.lengths[section as usize % self.lengths.len()];
+        let (stored, previous) = slot.get();
+        let previous = if stored == section { previous } else { UNKNOWN };
         let paths = self.paths(storage, section)?;
         let length = match cached::converted_length(storage, &paths) {
             Some(length) => length,
             // Converted by this very book, but not marked complete (a
             // picture found no room to be decoded): not again each time.
-            None if slot.get() != UNKNOWN
-                && slot.get() != FAILED
-                && storage.size(&paths.text).ok() == Some(u64::from(slot.get())) =>
+            None if previous != UNKNOWN
+                && previous != FAILED
+                && storage.size(&paths.text).ok() == Some(u64::from(previous)) =>
             {
-                slot.get()
+                previous
             }
-            None if slot.get() == FAILED => {
+            None if previous == FAILED => {
                 return Err(DocumentError::Malformed(Cow::Borrowed(
                     "chapter cannot be read",
                 )));
@@ -730,45 +738,85 @@ impl EpubDocument {
                 self.anchors.reset();
                 // What this book once converted is not matched against the
                 // files of a conversion begun now (and refused midway).
-                slot.set(UNKNOWN);
+                slot.set((section, UNKNOWN));
+                let chapter = self.spine.chapter(storage, section as usize)?;
                 let archive = self.archive.get(storage)?;
                 let entry = archive
                     .entry_by_record(storage, chapter.record)
                     .map_err(package::error)?;
-                let mut rules = if self.styles {
-                    package::styles(storage, &self.cache)?
+                let convert = |staged: Option<&str>| {
+                    let mut rules = if self.styles {
+                        package::styles(storage, &self.cache)?
+                    } else {
+                        Default::default()
+                    };
+                    // One's own after the book's: they win.
+                    let own = &self.styled(storage)?.user_css;
+                    if !own.is_empty() {
+                        rules.add_own(own);
+                    }
+                    let source = convert::Source::Zip {
+                        archive,
+                        entry: &entry,
+                        staged,
+                    };
+                    convert::convert(
+                        storage,
+                        &source,
+                        &paths,
+                        rules,
+                        self.styles,
+                        self.color,
+                        self.image_fit,
+                        convert::BookText::of(self.metadata.language.as_deref()),
+                    )
+                };
+                let stage = || {
+                    let reader = archive.reader(storage, &entry).map_err(package::error)?;
+                    package::inflated(
+                        storage,
+                        reader,
+                        entry.size,
+                        &paths.dir,
+                        "inflate.tmp",
+                        |path| convert(Some(path)),
+                    )
+                };
+                let can_stage =
+                    entry.method == paperpaw_sdk::zip::Method::Deflate && entry.size <= 64 << 20;
+                // Keep 32 KiB spare above the ZIP window, decoder (~10 KiB),
+                // compressed input (4 KiB) and live parser/style buffers.
+                let window = (entry.size as usize).min(32 * 1024);
+                let tight = paperpaw_sdk::image::heap_free()
+                    .is_some_and(|bytes| bytes < window + 64 * 1024);
+                let converted = if can_stage && tight {
+                    match stage() {
+                        // The final files may still fit without a scratch copy.
+                        Err(DocumentError::Storage(StorageError::Full)) => convert(None),
+                        result => result,
+                    }
                 } else {
-                    Default::default()
+                    match convert(None) {
+                        Err(
+                            DocumentError::OutOfMemory
+                            | DocumentError::Storage(StorageError::OutOfMemory),
+                        ) if can_stage => stage(),
+                        result => result,
+                    }
                 };
-                // One's own after the book's: they win.
-                let own = &self.styled(storage)?.user_css;
-                if !own.is_empty() {
-                    rules.add_own(own);
-                }
-                let source = convert::Source::Zip {
-                    archive,
-                    entry: &entry,
-                };
-                let converted = convert::convert(
-                    storage,
-                    &source,
-                    &paths,
-                    rules,
-                    self.styles,
-                    self.color,
-                    self.image_fit,
-                    convert::BookText::of(self.metadata.language.as_deref()),
-                );
                 // Short of memory, it is tried again: with more free, it
                 // may convert.
                 converted.inspect_err(|e| {
-                    if !matches!(e, DocumentError::OutOfMemory) {
-                        slot.set(FAILED);
+                    if matches!(
+                        e,
+                        DocumentError::Malformed(_) | DocumentError::UnsupportedFormat
+                    ) {
+                        slot.set((section, FAILED));
                     }
                 })?
             }
         };
-        slot.set(length);
+        slot.set((section, length));
         let blocks = (storage.size(&paths.index)? / u64::from(INDEX)) as u32;
         Ok((paths, length, blocks))
     }
@@ -985,7 +1033,7 @@ impl Document for EpubDocument {
 
     fn section_len(&self, section: u32) -> u32 {
         self.length(section)
-            .unwrap_or_else(|| self.spine.get(section as usize).map_or(0, |c| c.size))
+            .unwrap_or_else(|| self.spine.size(section as usize).unwrap_or(0))
     }
 
     /// Down to the character in its text node, as KOReader counts them,
@@ -1167,18 +1215,24 @@ impl Document for EpubDocument {
     }
 
     fn progress(&self, at: Locator) -> f32 {
-        let total: u64 = self.spine.iter().map(|c| u64::from(c.size)).sum();
+        let section = (at.section as usize).min(self.spine.len());
+        if self.spine.size(0).is_none() {
+            return section as f32 / self.spine.len() as f32;
+        }
+        let sum = |n| {
+            (0..n)
+                .filter_map(|i| self.spine.size(i))
+                .map(u64::from)
+                .sum::<u64>()
+        };
+        let total = sum(self.spine.len());
         if total == 0 {
             return 0.0;
         }
-        let section = (at.section as usize).min(self.spine.len());
-        let before: u64 = self.spine[..section]
-            .iter()
-            .map(|c| u64::from(c.size))
-            .sum();
-        let within = match (self.spine.get(section), self.length(section as u32)) {
-            (Some(chapter), Some(length)) if length > 0 => {
-                u64::from(chapter.size) * u64::from(at.offset.min(length)) / u64::from(length)
+        let before = sum(section);
+        let within = match (self.spine.size(section), self.length(section as u32)) {
+            (Some(size), Some(length)) if length > 0 => {
+                u64::from(size) * u64::from(at.offset.min(length)) / u64::from(length)
             }
             _ => 0,
         };
@@ -1191,6 +1245,9 @@ impl Document for EpubDocument {
         }
         let mut known = self.known.borrow_mut();
         if known.as_ref().is_none_or(|k| k.section != at.section) {
+            // Release the previous chapter's text and index windows before
+            // the next chapter needs its stylesheet and ZIP window.
+            *known = None;
             let (paths, length, blocks) = self.chapter(storage, at.section)?;
             *known = Some(Known {
                 section: at.section,
@@ -1235,7 +1292,8 @@ impl Document for EpubDocument {
             .ok()?
             .entry(storage, path)
             .ok()??;
-        let section = self.spine.iter().position(|c| c.record == entry.record())? as u32;
+        self.built(storage).ok()?;
+        let section = self.spine.position(storage, entry.record()).ok()??;
         let offset = fragment
             .and_then(|id| self.anchor(storage, section, id))
             .unwrap_or(0);

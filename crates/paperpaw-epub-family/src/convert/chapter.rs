@@ -4,16 +4,16 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use paperpaw_sdk::Storage;
 use paperpaw_sdk::document::{BlockKind, DocumentError, TextStyle};
 use paperpaw_sdk::image::Fit;
 use paperpaw_sdk::xml::{Token, Tokenizer, local_name};
+use paperpaw_sdk::{Storage, StorageError};
 
 use super::decode::{decode_image, decode_range, image_size};
 use super::elements::is_void;
 use super::{
-    BookText, CachePaths, Converter, FLUSH, FLUSH_SMALL, HEADER, Html, LIMIT, NodePaths, Source,
-    error, image_path, tables,
+    BookText, CachePaths, Converter, FLUSH, FLUSH_SMALL, HEADER, Html, INDEX, LIMIT, MAX_PATH,
+    NodePaths, Source, error, image_path, tables,
 };
 use crate::css::{self, Rules};
 use crate::fallible::{self, TryPush};
@@ -54,6 +54,9 @@ pub(crate) fn convert(
     }
     // Rules of the chapter's own `<style>` were dropped. Kept so, the
     // chapter would look different for good.
+    if converter.full && matches!(source, Source::Zip { .. }) {
+        return Err(StorageError::TooLarge.into());
+    }
     if converter.rules.out_of_memory {
         return Err(DocumentError::OutOfMemory);
     }
@@ -108,16 +111,14 @@ impl<'a> Converter<'a> {
             Source::Html { path, .. } | Source::Fb2 { path, .. } => storage.size(path)?,
         };
         paths.begin(storage)?;
-        // The buffers that take most are asked for so that a heap too short
-        // for them is an error, not a stop.
-        let oom = |_| DocumentError::OutOfMemory;
         let mut out = Vec::new();
-        out.try_reserve_exact(FLUSH + HEADER as usize)
-            .map_err(oom)?;
-        let mut text = String::new();
-        text.try_reserve_exact(LIMIT + 4).map_err(oom)?;
+        fallible::reserve_exact(&mut out, FLUSH + HEADER as usize)?;
         let mut index = Vec::new();
-        index.try_reserve_exact(FLUSH_SMALL + 4).map_err(oom)?;
+        fallible::reserve_exact(&mut index, FLUSH_SMALL.next_multiple_of(INDEX as usize))?;
+        // Flush after a whole line. Leave room for its path, /text()[n],
+        // two decimal offsets and separators so the last write won't double
+        // either buffer just before it is cleared.
+        let line = MAX_PATH + 48;
         Ok(Converter {
             storage,
             paths,
@@ -129,8 +130,8 @@ impl<'a> Converter<'a> {
             foreign: String::new(),
             block_foreign: false,
             chapter: fallible::string(name)?,
-            positions: String::new(),
-            xpointers: String::new(),
+            positions: fallible::string_with(FLUSH_SMALL + line)?,
+            xpointers: fallible::string_with(FLUSH_SMALL + line)?,
             node: None,
             origins: Vec::new(),
             origin_bytes: 0,
@@ -142,7 +143,7 @@ impl<'a> Converter<'a> {
             body: None,
             block_path: String::new(),
             // Blocks are split before they outgrow this, so it never grows.
-            text,
+            text: fallible::string_with(LIMIT + 4)?,
             runs: Vec::new(),
             align: None,
             book,
@@ -224,7 +225,21 @@ impl<'a> Converter<'a> {
         };
         match source {
             // An archive entry is no longer inflated once the budget is spent.
-            Source::Zip { archive, entry } => {
+            Source::Zip {
+                entry,
+                staged: Some(path),
+                ..
+            } => {
+                let read = feed_file(storage, path, &full, &mut tokenizer, &mut handle)?;
+                if !full.get() && read != u64::from(entry.size) {
+                    return Err(StorageError::Io.into());
+                }
+            }
+            Source::Zip {
+                archive,
+                entry,
+                staged: None,
+            } => {
                 let mut out_of_memory = false;
                 archive
                     .stream(storage, entry, &mut |chunk| {
@@ -237,7 +252,7 @@ impl<'a> Converter<'a> {
                 }
             }
             Source::Html { path, .. } => {
-                feed_html(storage, path, &full, &mut tokenizer, &mut handle)?;
+                feed_file(storage, path, &full, &mut tokenizer, &mut handle)?;
             }
             Source::Fb2 { path, encoding } => {
                 crate::fb2::feed(storage, path, *encoding, &full, &mut tokenizer, &mut handle)?;
@@ -263,18 +278,18 @@ impl<'a> Converter<'a> {
     }
 }
 
-/// Feeds the HTML file at `path` to the tokenizer, a piece at a time,
+/// Feeds markup from the file at `path` to the tokenizer, a piece at a time,
 /// until `full` says the budget is spent.
 // Its own frame, as a FictionBook's (`fb2::feed`): the piece read is not
 // in `convert`'s, which stays under the firmware's frame limit.
 #[inline(never)]
-fn feed_html(
+fn feed_file(
     storage: &dyn Storage,
     path: &str,
     full: &core::cell::Cell<bool>,
     tokenizer: &mut Tokenizer,
     emit: &mut dyn FnMut(Token<'_>),
-) -> Result<(), DocumentError> {
+) -> Result<u64, DocumentError> {
     let mut chunk = [0u8; 1024];
     let mut at = 0u64;
     while !full.get() {
@@ -287,7 +302,7 @@ fn feed_html(
             .map_err(|_| DocumentError::OutOfMemory)?;
         at += n as u64;
     }
-    Ok(())
+    Ok(at)
 }
 
 /// Pictures noted or decoded together, so the list of noted ones (or a

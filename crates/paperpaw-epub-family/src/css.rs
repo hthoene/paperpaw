@@ -14,7 +14,6 @@
 //!
 //! The parser is fed text in chunks and keeps only the rule being read.
 
-use alloc::collections::TryReserveError;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -701,69 +700,33 @@ pub(crate) fn parse_align(value: &str) -> Option<Align> {
     .map(|(_, align)| align)
 }
 
-/// A simple selector: element name and/or one class.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Selector {
-    pub tag: Option<String>,
-    pub class: Option<String>,
-}
-
-impl Selector {
-    fn parse(text: &str) -> Result<Option<Selector>, DocumentError> {
-        let text = text.trim();
-        if text.is_empty()
-            || text
-                .chars()
-                .any(|c| c.is_whitespace() || matches!(c, '>' | '+' | '~' | ':' | '[' | '#' | '*'))
-        {
-            return Ok(None);
-        }
-        let (tag, class) = match text.split_once('.') {
-            Some((tag, class)) if !class.contains('.') => (tag, Some(class)),
-            Some(_) => return Ok(None),
-            None => (text, None),
-        };
-        Ok(Some(Selector {
-            tag: (!tag.is_empty())
-                .then(|| fallible::lowercase(tag))
-                .transpose()?,
-            class: class.map(fallible::string).transpose()?,
-        }))
-    }
-
-    pub fn matches(&self, tag: &str, classes: &str) -> bool {
-        self.tag.as_deref().is_none_or(|t| t == tag)
-            && self
-                .class
-                .as_deref()
-                .is_none_or(|c| classes.split_ascii_whitespace().any(|k| k == c))
-    }
-
-    /// Class selectors outrank element selectors.
-    pub fn specificity(&self) -> u8 {
-        u8::from(self.class.is_some()) * 2 + u8::from(self.tag.is_some())
-    }
-}
+mod file;
+mod rule;
+use rule::Rule;
 
 /// Stylesheet rules in source order, with the font families they name
 /// and the fonts the stylesheets embed.
 #[derive(Debug, Default)]
 pub(crate) struct Rules {
-    pub rules: Vec<(Selector, Props)>,
+    /// The cache text itself. Rules index it, including any chapter styles
+    /// appended later. Only matching declarations need to become `Props`.
+    text: String,
+    rules: Vec<Rule>,
+    sheet: Option<file::Sheet>,
     /// Font family names in the order first named.
     pub families: Vec<String>,
     pub faces: Vec<FontFace>,
     /// One's own rules (see [`Rules::add_own`]): after all others.
-    own: Vec<(Selector, Props)>,
+    own: Vec<Rule>,
     /// A rule or font was dropped as the heap had no room for it.
     pub out_of_memory: bool,
-    /// The last elements' properties (see [`Rules::props_remembered`]).
+    /// The last elements' properties (see [`Rules::lookup`]).
     memo: Vec<Remembered>,
     /// The entry of `memo` replaced next once it is full.
     memo_next: usize,
 }
 
-/// What [`Rules::props`] found for an element: its tag and class
+/// What [`Rules::lookup`] found for an element: its tag and class
 /// attribute side by side in `key`, the first `tag` bytes the tag.
 #[derive(Debug)]
 struct Remembered {
@@ -805,15 +768,20 @@ const MAX_RULES: usize = 512;
 const MAX_FACES: usize = 64;
 
 impl Rules {
-    /// What the rules set for an element, by specificity, then order.
-    pub fn props(&self, tag: &str, classes: &str) -> Props {
+    /// Cached publisher declarations precede chapter rules of equal
+    /// specificity. The user stylesheet overrides both.
+    fn cascade(&self, tag: &str, classes: &str, levels: &[Props; 4]) -> Props {
         let mut props = Props::default();
-        // The book's rules, then one's own over them.
-        for rules in [&self.rules, &self.own] {
-            for level in 0..=3 {
-                for (selector, rule) in rules {
-                    if selector.specificity() == level && selector.matches(tag, classes) {
-                        props.apply(rule);
+        for (own, rules) in [(false, &self.rules), (true, &self.own)] {
+            for (level, base) in levels.iter().enumerate() {
+                if !own {
+                    props.apply(base);
+                }
+                for rule in rules {
+                    if usize::from(rule.specificity()) == level
+                        && rule.matches(&self.text, tag, classes)
+                    {
+                        props.apply(&rule.props(&self.text));
                     }
                 }
             }
@@ -821,20 +789,38 @@ impl Rules {
         props
     }
 
-    /// As [`Rules::props`], remembered for the last few elements: in a
-    /// chapter the same tags and classes come again and again. Adding
-    /// rules forgets them.
+    #[cfg(test)]
+    pub fn props(&self, tag: &str, classes: &str) -> Props {
+        self.cascade(tag, classes, &[Props::default(); 4])
+    }
+
+    #[cfg(test)]
     pub fn props_remembered(&mut self, tag: &str, classes: &str) -> Props {
+        self.lookup(&paperpaw_sdk::NoStorage, tag, classes)
+            .unwrap_or_default()
+    }
+
+    /// The last few elements repeat often, including after a page break.
+    pub fn lookup(
+        &mut self,
+        storage: &dyn paperpaw_sdk::Storage,
+        tag: &str,
+        classes: &str,
+    ) -> Result<Props, DocumentError> {
         if let Some(known) = self.memo.iter().find(|m| m.is(tag, classes)) {
-            return known.props;
+            return Ok(known.props);
         }
-        let props = self.props(tag, classes);
+        let mut levels = [Props::default(); 4];
+        if let Some(sheet) = &self.sheet {
+            sheet.lookup(storage, tag, classes, &mut levels)?;
+        }
+        let props = self.cascade(tag, classes, &levels);
         let len = tag.len() + classes.len();
         let (Ok(tag_len), Ok(len_byte)) = (u8::try_from(tag.len()), u8::try_from(len)) else {
-            return props;
+            return Ok(props);
         };
         if len > MEMO_KEY {
-            return props;
+            return Ok(props);
         }
         let mut key = [0; MEMO_KEY];
         key[..tag.len()].copy_from_slice(tag.as_bytes());
@@ -853,7 +839,7 @@ impl Rules {
             *slot = entry;
             self.memo_next = (self.memo_next + 1) % MEMO;
         }
-        props
+        Ok(props)
     }
 
     /// Adds one's own stylesheet `css`: its rules apply after all of the
@@ -953,25 +939,31 @@ impl Rules {
         if props.is_empty() {
             return;
         }
-        for selector in selectors.split(',').map(Selector::parse) {
-            let selector = match selector {
-                Ok(Some(selector)) => selector,
-                Ok(None) => continue,
-                Err(_) => {
-                    self.out_of_memory = true;
-                    break;
-                }
-            };
+        for selector in selectors.split(',').map(str::trim) {
             if self.rules.len() >= MAX_RULES {
                 break;
             }
-            if self.rules.try_reserve(1).is_err() {
+            if self.append(selector, &props).is_err() {
                 self.out_of_memory = true;
                 break;
             }
-            self.rules.push((selector, props));
-            self.memo.clear();
         }
+    }
+
+    fn append(&mut self, selector: &str, props: &Props) -> Result<(), DocumentError> {
+        let start = self.text.len();
+        let Some(rule) = Rule::new(start, selector) else {
+            return Ok(());
+        };
+        fallible::reserve(&mut self.rules, 1)?;
+        self.text.try_push_str(selector)?;
+        rule.lowercase_tag(&mut self.text);
+        self.text.try_push('\t')?;
+        props.encode(&mut self.text)?;
+        self.text.try_push('\n')?;
+        self.rules.push(rule);
+        self.memo.clear();
+        Ok(())
     }
 
     /// Cache form: one `@family<TAB>name` line per family, then one
@@ -984,8 +976,8 @@ impl Rules {
         out
     }
 
-    /// The cache form (see `encode`) a line at a time, each with its line
-    /// end, so that it is never all in memory.
+    /// Send each cache line with its line ending. Only family names need
+    /// formatting here, since the rules already have the cache form.
     pub fn encode_lines(&self, out: &mut dyn FnMut(&str)) -> Result<(), DocumentError> {
         let mut line = String::new();
         for family in &self.families {
@@ -995,47 +987,58 @@ impl Rules {
             line.try_push('\n')?;
             out(&line);
         }
-        for (selector, props) in &self.rules {
-            line.clear();
-            if let Some(tag) = &selector.tag {
-                line.try_push_str(tag)?;
-            }
-            if let Some(class) = &selector.class {
-                line.try_push('.')?;
-                line.try_push_str(class)?;
-            }
-            line.try_push('\t')?;
-            props.encode(&mut line)?;
-            line.try_push('\n')?;
-            out(&line);
+        for rule in &self.rules {
+            out(rule.line(&self.text));
         }
         Ok(())
     }
 
     #[cfg(test)]
     pub fn decode(text: &str) -> Rules {
-        Self::try_decode(text).unwrap_or_default()
+        Self::try_decode(String::from(text)).unwrap_or_default()
     }
 
-    /// The rules of their cache form; an error where the heap has no room
-    /// for them. The list of rules is made once, as long as it must be.
-    pub fn try_decode(text: &str) -> Result<Rules, TryReserveError> {
+    /// The resolved entries, independent of where the cache put each line.
+    #[cfg(test)]
+    pub fn entries(&self) -> Vec<(&str, Props)> {
+        self.rules
+            .iter()
+            .map(|r| (r.selector(&self.text), r.props(&self.text)))
+            .collect()
+    }
+
+    /// Reuse the buffer read from the card. Expanding every rule here
+    /// would leave too little room for the chapter's ZIP window on the X4.
+    pub fn try_decode(mut text: String) -> Result<Rules, DocumentError> {
         let mut families = Vec::new();
         let mut rules = Vec::new();
         let lines = text.lines().filter(|l| !l.starts_with("@family\t"));
-        rules.try_reserve_exact(lines.count())?;
-        for line in text.lines() {
+        fallible::reserve_exact(&mut rules, lines.take(MAX_RULES).count())?;
+        let mut offset = 0;
+        for raw in text.split_inclusive('\n') {
+            let start = offset;
+            offset += raw.len();
+            let line = raw.trim_end_matches(['\r', '\n']);
             let Some((selector, props)) = line.split_once('\t') else {
                 continue;
             };
             if selector == "@family" {
-                families.try_reserve(1)?;
-                families.push(String::from(props));
-            } else if let Ok(Some(selector)) = Selector::parse(selector) {
-                rules.push((selector, Props::decode(props)));
+                fallible::push(&mut families, fallible::string(props)?)?;
+            } else if rules.len() < MAX_RULES
+                && let Some(rule) = Rule::new(start, selector)
+            {
+                rules.push(rule);
             }
         }
+        // An inline rule may follow the last cached line.
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.try_push('\n')?;
+        }
+        for rule in &rules {
+            rule.lowercase_tag(&mut text);
+        }
         Ok(Rules {
+            text,
             rules,
             families,
             ..Rules::default()
@@ -1332,7 +1335,7 @@ mod tests {
         assert_eq!((hang.margin_left, hang.margin_right), (Some(200), Some(0)));
         assert_eq!(hang.sides(), (200, 0));
         let copy = Rules::decode(&r.encode());
-        assert_eq!(copy.rules, r.rules);
+        assert_eq!(copy.entries(), r.entries());
     }
 
     #[test]
@@ -1361,7 +1364,7 @@ mod tests {
             (Some(false), Some(false))
         );
         let copy = Rules::decode(&r.encode());
-        assert_eq!(copy.rules, r.rules);
+        assert_eq!(copy.entries(), r.entries());
     }
 
     #[test]
@@ -1376,7 +1379,7 @@ mod tests {
         assert_eq!(p("c").list_style, None);
         assert_eq!(p("d").list_style, Some(ListStyle::None));
         let copy = Rules::decode(&r.encode());
-        assert_eq!(copy.rules, r.rules);
+        assert_eq!(copy.entries(), r.entries());
         assert_eq!(Props::decode(" y99").list_style, None);
     }
 
@@ -1393,7 +1396,7 @@ mod tests {
         assert_eq!(p("il").initial_letter, Some(3));
         assert_eq!(p("no").float_left, Some(false));
         let copy = Rules::decode(&r.encode());
-        assert_eq!(copy.rules, r.rules);
+        assert_eq!(copy.entries(), r.entries());
     }
 
     #[test]
@@ -1414,7 +1417,7 @@ mod tests {
         assert_eq!(FontSize::Absolute(75).of(200), 75);
         assert_eq!(FontSize::Relative(50).of(50), 50);
         let copy = Rules::decode(&r.encode());
-        assert_eq!(copy.rules, r.rules);
+        assert_eq!(copy.entries(), r.entries());
     }
 
     #[test]
@@ -1441,7 +1444,7 @@ mod tests {
         assert_eq!(r.props("p", "left").align, Some(Align::Left));
         assert_eq!(r.props("p", "").align, Some(Align::Center));
         let copy = Rules::decode(&r.encode());
-        assert_eq!(copy.rules, r.rules);
+        assert_eq!(copy.entries(), r.entries());
     }
 
     #[test]

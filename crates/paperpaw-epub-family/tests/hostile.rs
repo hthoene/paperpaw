@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use paperpaw_epub_family::{EpubDocument, Fb2Document, HtmlDocument, MarkdownDocument};
-use paperpaw_sdk::document::{Align, Document, Locator};
+use paperpaw_sdk::document::{Align, Document, DocumentError, Locator};
 use paperpaw_sdk::{DirEntry, MemoryStorage, Storage, StorageError};
 use paperpaw_zip::testing::ZipBuilder;
 
@@ -88,6 +88,8 @@ struct Card {
     files: MemoryStorage,
     reads: Cell<usize>,
     writes: Cell<usize>,
+    fail_text: Cell<bool>,
+    fail_scratch: Cell<bool>,
     /// Reads by file.
     reads_by_file: RefCell<BTreeMap<String, usize>>,
 }
@@ -98,6 +100,8 @@ impl Card {
             files: MemoryStorage::new().with(path, book),
             reads: Cell::new(0),
             writes: Cell::new(0),
+            fail_text: Cell::new(false),
+            fail_scratch: Cell::new(false),
             reads_by_file: RefCell::new(BTreeMap::new()),
         }
     }
@@ -161,6 +165,12 @@ impl Storage for Card {
     fn append(&self, path: &str, data: &[u8]) -> Result<(), StorageError> {
         paused(|| {
             self.writes.set(self.writes.get() + 1);
+            if path.ends_with("/txt") && self.fail_text.replace(false) {
+                return Err(StorageError::OutOfMemory);
+            }
+            if path.ends_with("/inflate.tmp") && self.fail_scratch.replace(false) {
+                return Err(StorageError::Full);
+            }
             self.files.append(path, data)
         })
     }
@@ -387,19 +397,24 @@ fn what_a_chapter_writes_is_bounded_by_its_size() {
     }
     chapter.push_str("</body></html>");
     let card = Card::new("book.epub", epub(&chapter));
-    let (read, peak) = open_and_read(&card);
+    // Pathological expansion must not publish a shortened chapter as complete.
+    let (result, peak) = peak(|| {
+        let doc = EpubDocument::open(&card, "book.epub").unwrap();
+        doc.block_at(&card, Locator::START)
+    });
     assert!(peak < PLAIN_PEAK, "{peak} bytes at once");
-    assert!(read.blocks > 0);
+    assert!(matches!(
+        result,
+        Err(DocumentError::Storage(StorageError::TooLarge))
+    ));
     let written = card.bytes_below(".paperpaw");
     assert!(
         written < 16 * chapter.len() as u64 + (2 << 20),
         "{written} bytes written"
     );
-    // Opened again, it is read from the cache as it is.
-    let writes = card.writes.get();
-    let doc = EpubDocument::open(&card, "book.epub").unwrap();
-    assert_eq!(read_all(&doc, &card), read);
-    assert_eq!(card.writes.get(), writes);
+    let mut files = Vec::new();
+    list_all(&card.files, ".paperpaw", &mut files);
+    assert!(!files.iter().any(|file| file.ends_with("/end")));
 }
 
 #[test]
@@ -670,7 +685,7 @@ fn epub_with_opf(opf: &str, chapter: &str) -> Vec<u8> {
 }
 
 #[test]
-fn a_package_of_endless_metadata_is_read_once_in_bounded_memory() {
+fn a_package_of_endless_metadata_is_read_in_bounded_memory() {
     let mut opf = String::from(
         "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\">\
          <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>",
@@ -697,7 +712,7 @@ fn a_package_of_endless_metadata_is_read_once_in_bounded_memory() {
     let metadata = doc.metadata();
     assert!(metadata.title.as_ref().unwrap().len() <= 512);
     assert!(metadata.subjects.len() <= 32 && metadata.authors.len() <= 16);
-    assert_eq!(doc.sections(), 4096);
+    assert_eq!(doc.sections(), 20_000);
     // Opened again, from what was kept of it.
     let writes = card.writes.get();
     let again = EpubDocument::open(&card, "book.epub").unwrap();
@@ -859,6 +874,65 @@ fn chapter_text() -> String {
         "{}/sections/0/txt",
         paperpaw_sdk::library::kept_path(".paperpaw/plugins/format-epub", "", "book.epub")
     )
+}
+
+#[test]
+fn tight_heap_stages_before_converting_and_a_full_card_can_still_stream() {
+    thread_local! {
+        static TIGHT: Cell<bool> = const { Cell::new(false) };
+    }
+    const FREE: fn() -> Option<usize> = || TIGHT.get().then_some(72 * 1024);
+    paperpaw_sdk::image::set_heap_free(&FREE);
+    let chapter = format!(
+        "<html><body>{}<p>End</p></body></html>",
+        "<p>Hello мир.</p>".repeat(1800)
+    );
+    let scratch = chapter_text().replace("/txt", "/inflate.tmp");
+    let ordinary = Card::new("book.epub", epub(&chapter));
+    let expected = open_and_read(&ordinary).0;
+    assert_eq!(ordinary.reads_of("/inflate.tmp"), 0);
+
+    TIGHT.set(true);
+    for full in [false, true] {
+        let card = Card::new("book.epub", epub(&chapter));
+        card.fail_scratch.set(full);
+        assert_eq!(open_and_read(&card).0, expected);
+        assert!(!card.fail_scratch.get());
+        assert_eq!(card.reads_of("/inflate.tmp") > 0, !full);
+        assert!(!card.exists(&scratch));
+    }
+    TIGHT.set(false);
+}
+
+#[test]
+fn retry_without_the_inflater_commits_only_a_complete_chapter() {
+    let chapter = format!(
+        "<html><body>{}<p>End</p></body></html>",
+        "<p>Hello мир.</p>".repeat(600)
+    );
+    let card = Card::new("book.epub", epub(&chapter));
+    let scratch = chapter_text().replace("/txt", "/inflate.tmp");
+    let end = chapter_text().replace("/txt", "/end");
+    let doc = EpubDocument::open(&card, "book.epub").unwrap();
+    card.fail_text.set(true);
+    card.fail_scratch.set(true);
+    assert!(matches!(
+        doc.block_at(&card, Locator::START),
+        Err(DocumentError::Storage(StorageError::Full))
+    ));
+    assert!(!card.exists(&end));
+    assert!(!card.exists(&scratch));
+    drop(doc);
+
+    // Interrupted staging leaves untrusted scratch data.
+    card.write(&scratch, b"wrong chapter").unwrap();
+    card.fail_text.set(true);
+    let read = open_and_read(&card).0;
+    assert!(!card.fail_text.get());
+    assert!(card.reads_of("/inflate.tmp") > 0);
+    assert!(!card.exists(&scratch));
+    assert_eq!((read.blocks, read.last.as_str()), (601, "End"));
+    assert_eq!(open_and_read(&card).0, read);
 }
 
 #[test]

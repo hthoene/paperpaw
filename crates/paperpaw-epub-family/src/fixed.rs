@@ -104,7 +104,12 @@ fn spine_item(attrs: &Attrs<'_>) -> Result<(u64, u8), DocumentError> {
     Ok((id, asks))
 }
 
-fn read_opf(storage: &dyn Storage, archive: &ZipArchive, path: &str) -> Result<Opf, DocumentError> {
+fn read_opf(
+    storage: &dyn Storage,
+    archive: &ZipArchive,
+    path: &str,
+    collect: bool,
+) -> Result<Opf, DocumentError> {
     let base = fallible::string(dir_of(path))?;
     let mut opf = Opf::default();
     // Whether the text read is the layout's `<meta>`'s, and that text.
@@ -136,12 +141,19 @@ fn read_opf(storage: &dyn Storage, archive: &ZipArchive, path: &str) -> Result<O
                         "spine" => {
                             opf.rtl = get("page-progression-direction")?.as_deref() == Some("rtl");
                         }
-                        "item" if opf.items.len() < 2 * MAX_PAGES => {
+                        "item" if collect && opf.items.len() < 2 * MAX_PAGES => {
                             manifest_item(storage, archive, &base, &attrs, &mut opf.items)?;
                         }
-                        "itemref" if opf.spine.len() < 2 * MAX_PAGES => {
+                        "itemref" => {
                             let item = spine_item(&attrs)?;
-                            fallible::push(&mut opf.spine, item)?;
+                            if collect {
+                                if opf.spine.len() >= 2 * MAX_PAGES {
+                                    return Err(paperpaw_sdk::StorageError::TooLarge.into());
+                                }
+                                fallible::push(&mut opf.spine, item)?;
+                            } else {
+                                opf.fixed |= item.1 == PAGINATED;
+                            }
                         }
                         _ => {}
                     }
@@ -355,11 +367,12 @@ pub(crate) fn open(
         {
             return Ok(None);
         }
-        let opf = read_opf(storage, &archive, &package)?;
-        if !opf.fixed && !opf.spine.iter().any(|&(_, asks)| asks == PAGINATED) {
-            // Most books: nothing is kept for them.
+        // Most books reflow. Do not retain or resolve thousands of
+        // manifest entries merely to detect a fixed-layout publication.
+        if !read_opf(storage, &archive, &package, false)?.fixed {
             return Ok(None);
         }
+        let opf = read_opf(storage, &archive, &package, true)?;
         let _ = storage.remove_dir_all(&cache);
         let _ = storage.create_dir(&cache);
         if list_pages(storage, &archive, &opf, &list)? == 0 {

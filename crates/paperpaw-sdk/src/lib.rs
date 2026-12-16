@@ -558,6 +558,9 @@ pub mod xml {
 /// Streaming JPEG, PNG and GIF decoding to gray or colour (see
 /// `paperpaw-image`).
 pub mod image {
+    pub use paperpaw_image::heap_free;
+    #[cfg(feature = "kernel")]
+    pub use paperpaw_image::set_heap_free;
     pub use paperpaw_image::{
         AlphaFile, AlphaWriter, ColorFile, ColorWriter, Decoded, Downscaler, Fit, Format, GrayFile,
         GrayWriter, ImageError, ImageFile, ImageSink, PngWriter, Source, decode, dimensions, luma,

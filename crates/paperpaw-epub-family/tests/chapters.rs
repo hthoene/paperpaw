@@ -404,6 +404,24 @@ fn locators_past_the_end_or_in_other_sections_find_nothing() {
 }
 
 #[test]
+fn style_runs_cross_the_record_boundary() {
+    let word = "ё".repeat(2200);
+    let (storage, doc) = one(&format!("<p><b>{word}</b><i>end</i></p>"));
+    let read = blocks(&doc, &storage);
+    assert!(read.len() > 1);
+    let mut bytes = 0;
+    for (_, block) in &read {
+        for (at, _) in block.text.char_indices() {
+            let style = block.style_at(at);
+            assert_eq!(style.bold(), bytes + at < word.len());
+            assert_eq!(style.italic(), bytes + at >= word.len());
+        }
+        bytes += block.text.len();
+    }
+    assert_eq!(bytes, word.len() + 3);
+}
+
+#[test]
 fn small_capitals_of_the_books_stylesheet_apply() {
     let body = "<p class=\"sc\">From the sheet</p>\
                 <p style=\"font-variant: small-caps\">From the attribute</p>";
@@ -532,4 +550,42 @@ fn drop_capitals_come_from_a_large_letter_floated_left_or_initial_letter() {
     let styled = "<style>.dc { float: left; font-size: 400% }</style>\
                   <p><span class=\"dc\">L</span>orem ipsum</p>";
     assert_eq!(caps(styled), [3]);
+}
+
+#[test]
+fn the_last_chapter_is_reachable_across_the_old_spine_limit() {
+    for count in [4095, 4096, 4097] {
+        let mut bodies = vec![String::from("<p>start</p>"); count - 1];
+        bodies.push(String::from("<p>Конец. The end.</p>"));
+        let (storage, doc) = open(book(&bodies, &[]));
+        let last = Locator::new(count as u32 - 1, 0);
+        assert_eq!(doc.sections(), count as u32);
+        let block = doc.block_at(&storage, last).unwrap().unwrap();
+        assert_eq!(block.text, "Конец. The end.");
+        assert!(
+            doc.block_at(&storage, Locator::new(count as u32, 0))
+                .unwrap()
+                .is_none()
+        );
+        let cached = EpubDocument::open(&storage, "book.epub").unwrap();
+        assert_eq!(cached.sections(), count as u32);
+        assert_eq!(
+            cached.block_at(&storage, last).unwrap().unwrap().text,
+            "Конец. The end."
+        );
+    }
+}
+
+#[test]
+fn styles_after_the_first_512_rules_still_apply_in_source_order() {
+    let mut css = String::from("p.кириллица { display: none }\n");
+    for i in 0..3000 {
+        css.push_str(&format!(
+            ".other{i} {{ margin-left: 1em; font-weight: bold }}\n"
+        ));
+    }
+    css.push_str("p.кириллица { display: block } .gone { display: none }");
+    let body = r#"<p class="кириллица">Конец</p><p class="gone">Hidden</p>"#;
+    let (storage, doc) = open(book_with(&[body.to_string()], &css, &[], false));
+    assert_eq!(text(&doc, &storage).trim(), "Конец");
 }

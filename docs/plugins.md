@@ -986,6 +986,13 @@ functions keep their behavior. Readers using `PageType` and
 selection. Their page indexes must use the current layout key;
 `layout::VERSION` is a cache revision, separate from the native plugin
 interface.
+For a compressed image, `zip::EntryReader::peek` returns the next
+chunk without consuming it. Inspect the header before choosing a decoder.
+Continue with the same reader and read to EOF to verify the checksum.
+A linked host may report free bytes through `image::heap_free`. Use this
+to choose between streaming and staging a compressed chapter. Keep
+allocations fallible even when the reported space looks sufficient.
+
 `PageType::patterns` gives the patterns of the page's language with the
 letters the reader keeps before and after a hyphen (`HYPHEN_MIN_LEFT`,
 `HYPHEN_MIN_RIGHT`; 0: the table's own, see

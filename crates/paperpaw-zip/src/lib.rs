@@ -1,7 +1,7 @@
 //! A streaming ZIP reader.
 //!
-//! Only an index of the central directory is kept in memory: 8 bytes per
-//! entry (name hash and directory offset); details are read from storage
+//! Small directories keep a hash and offset per file. Large ones keep a
+//! bounded set of filters over consecutive records. Details are read from storage
 //! on lookup. Entries are inflated chunk by chunk, so a large EPUB never has
 //! to fit into RAM. Supports the "stored" and
 //! "deflate" methods, which cover EPUB and most other ZIP-based formats.
@@ -13,6 +13,9 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+
+mod directory;
+use directory::{Piece, find_end_record};
 
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
@@ -104,8 +107,40 @@ impl Entry {
 #[derive(Debug, Clone)]
 pub struct ZipArchive {
     path: String,
-    /// `(name hash, offset of the central directory record)`, sorted.
+    /// Eight-byte slots, either sorted entries or a directory of filters.
+    /// Keep the storage layout shared with interface-7 plugins.
     index: Vec<(u32, u32)>,
+}
+
+/// At most 12.76 KiB. A large directory uses one extra header slot
+/// (entry count, end offset), then exactly GROUPS groups. The first
+/// slot of a group gives its offset and count, the rest its Bloom filter.
+const GROUPS: usize = 96;
+const GROUP_SLOTS: usize = 17;
+const DENSE: usize = GROUPS * GROUP_SLOTS;
+
+type Group = [(u32, u32); GROUP_SLOTS];
+
+enum Directory<'a> {
+    Sorted(&'a [(u32, u32)]),
+    Grouped {
+        groups: &'a [Group],
+        count: usize,
+        end: u64,
+    },
+}
+
+// A false positive only adds a read. Both directory forms compare
+// complete names before returning an entry.
+fn positions(hash: u32) -> impl Iterator<Item = (usize, u32, u32)> {
+    [hash, hash.rotate_left(15)].into_iter().map(|n| {
+        let slot = 1 + (n & 15) as usize;
+        (slot, 1 << ((n >> 4) & 31), 1 << ((n >> 9) & 31))
+    })
+}
+
+fn may_have(group: &Group, hash: u32) -> bool {
+    positions(hash).all(|(i, a, b)| group[i].0 & a != 0 && group[i].1 & b != 0)
 }
 
 /// FNV-1a, to find entries without keeping their names in memory. ASCII
@@ -267,112 +302,6 @@ const DIRECTORY: usize = 2048;
 /// A record and a name of up to 82 bytes: what a lookup reads at once.
 const NAMED: usize = 128;
 
-/// A piece of the archive read at once, to take records from; freed with
-/// the indexing.
-struct Piece {
-    bytes: Vec<u8>,
-    /// Where `bytes` begins in the file, and how many of them are read.
-    at: u64,
-    read: usize,
-}
-
-impl Piece {
-    /// Room for `most` bytes (a record's at least).
-    fn new(most: usize) -> Result<Self, ZipError> {
-        Ok(Piece {
-            bytes: zeroed(most.max(RECORD))?,
-            at: 0,
-            read: 0,
-        })
-    }
-
-    /// The `len` bytes at `at` of the file `size` long, read with what
-    /// follows them where they are not at hand; `None` where `len` is more
-    /// than the piece holds.
-    fn get(
-        &mut self,
-        (storage, path, size): (&dyn Storage, &str, u64),
-        at: u64,
-        len: usize,
-    ) -> Result<Option<&[u8]>, ZipError> {
-        if len > self.bytes.len() {
-            return Ok(None);
-        }
-        let held = at >= self.at && at + len as u64 <= self.at + self.read as u64;
-        if !held {
-            let want = size.saturating_sub(at).min(self.bytes.len() as u64) as usize;
-            (self.at, self.read) = (at, 0);
-            while self.read < want {
-                let into = self.bytes.get_mut(self.read..want).unwrap_or_default();
-                let n = storage.read_at(path, at + self.read as u64, into)?;
-                if n == 0 {
-                    break;
-                }
-                self.read += n;
-            }
-            if self.read < len {
-                return Err(ZipError::Invalid("unexpected end of file"));
-            }
-        }
-        let from = (at - self.at) as usize;
-        Ok(self.bytes.get(from..from + len))
-    }
-}
-
-/// Finds the end-of-central-directory record and returns it, searching
-/// backwards from the end of the file in small steps: it usually is the
-/// last 22 bytes, but an archive comment may follow it.
-///
-/// The record taken is the one whose comment ends with the file. Only if
-/// there is none (data after the archive, a damaged comment) is the last
-/// one taken whose central directory lies before it, so that a signature
-/// inside a comment is not mistaken for the record.
-fn find_end_record(
-    storage: &dyn Storage,
-    path: &str,
-    size: u64,
-) -> Result<[u8; EOCD_SIZE as usize], ZipError> {
-    const STEP: u64 = 1024;
-    if size < EOCD_SIZE {
-        return Err(ZipError::Invalid("too small"));
-    }
-    let lowest = size.saturating_sub(EOCD_SIZE + MAX_COMMENT);
-    let mut fallback = None;
-    let mut end = size;
-    while end > lowest {
-        let start = end.saturating_sub(STEP).max(lowest);
-        // Overlap by a record less one byte, so every record that starts
-        // in this step is read whole.
-        let len = ((end + EOCD_SIZE - 1).min(size) - start) as usize;
-        let window = read_exact(storage, path, start, len)?;
-        for i in (0..(end - start) as usize).rev() {
-            let Some(record) = window
-                .get(i..i + EOCD_SIZE as usize)
-                .and_then(|r| <[u8; EOCD_SIZE as usize]>::try_from(r).ok())
-            else {
-                continue;
-            };
-            if record[..4] != [0x50, 0x4b, 0x05, 0x06] {
-                continue;
-            }
-            let at = start + i as u64;
-            let comment_end = at + EOCD_SIZE + u64::from(u16_at(&record, 20).unwrap_or(0));
-            if comment_end == size {
-                return Ok(record);
-            }
-            let cd_offset = u32_at(&record, 16).unwrap_or(0);
-            let cd_end = u64::from(cd_offset) + u64::from(u32_at(&record, 12).unwrap_or(0));
-            // ZIP64 keeps the central directory's place elsewhere.
-            let before = cd_offset == u32::MAX || cd_end <= at;
-            if before && fallback.is_none() {
-                fallback = Some(record);
-            }
-        }
-        end = start;
-    }
-    fallback.ok_or(ZipError::Invalid("no end of central directory"))
-}
-
 impl ZipArchive {
     /// Reads the central directory of the archive at `path`, a piece of
     /// it at a time, so even large directories need little memory.
@@ -400,44 +329,43 @@ impl ZipArchive {
             return Err(ZipError::Invalid("central directory out of range"));
         }
 
-        let mut index = Vec::new();
-        index
-            .try_reserve_exact(usize::from(count))
-            .map_err(|_| ZipError::OutOfMemory)?;
+        let count = usize::from(count);
         let mut at = u64::from(cd_offset);
-        let bad = ZipError::Invalid("bad central directory entry");
-        let file = (storage, path, size);
+        let file = (storage, path, cd_end);
         let mut piece = Piece::new(piece.min(cd_size as usize))?;
-        for _ in 0..count {
-            if at + RECORD as u64 > cd_end || at > u64::from(u32::MAX) {
-                return Err(bad);
+        let index = if count <= DENSE {
+            let mut index = Vec::new();
+            index
+                .try_reserve_exact(count)
+                .map_err(|_| ZipError::OutOfMemory)?;
+            for _ in 0..count {
+                let offset = at as u32;
+                let hashed = piece.next_hash(file, &mut at)?;
+                index.push((hashed, offset));
             }
-            let head = piece.get(file, at, RECORD)?.ok_or(bad.clone())?;
-            let field = |offset| u16_at(head, offset).map(u64::from).ok_or(bad.clone());
-            if u32_at(head, 0) != Some(0x0201_4b50) {
-                return Err(bad);
+            paperpaw_sort::sort_unstable(&mut index);
+            index
+        } else {
+            let end = u32::try_from(cd_end).map_err(|_| ZipError::Unsupported("ZIP64"))?;
+            let mut index = Vec::new();
+            index
+                .try_reserve_exact(DENSE + 1)
+                .map_err(|_| ZipError::OutOfMemory)?;
+            index.push((count as u32, end));
+            for i in 0..GROUPS {
+                let n = (i + 1) * count / GROUPS - i * count / GROUPS;
+                let mut group = [(0, 0); GROUP_SLOTS];
+                group[0] = (at as u32, n as u32);
+                for _ in 0..n {
+                    for (slot, a, b) in positions(piece.next_hash(file, &mut at)?) {
+                        group[slot].0 |= a;
+                        group[slot].1 |= b;
+                    }
+                }
+                index.extend_from_slice(&group);
             }
-            let (name_len, rest) = (field(28)?, field(30)? + field(32)?);
-            let named = RECORD + name_len as usize;
-            // Hashed as the entry is named (see `ZipArchive::record`).
-            let hashed = match piece.get(file, at, named)? {
-                Some(record) => hash_lossy(record.get(RECORD..).unwrap_or_default()),
-                // A name longer than the piece: read on its own.
-                None => hash_lossy(&read_exact(
-                    storage,
-                    path,
-                    at + RECORD as u64,
-                    name_len as usize,
-                )?),
-            };
-            index.push((hashed, at as u32));
-            at += RECORD as u64 + name_len + rest;
-        }
-        drop(piece);
-        // The shared sorter's unstable sort, in place: its stable one would add
-        // a 4-byte position per entry on top of this index (2,000 entries:
-        // 8 KB more). The (hash, offset) pairs are unique, so the order is the same.
-        paperpaw_sort::sort_unstable(&mut index);
+            index
+        };
         let mut owned = String::new();
         owned
             .try_reserve_exact(path.len())
@@ -446,13 +374,29 @@ impl ZipArchive {
         Ok(ZipArchive { path: owned, index })
     }
 
+    fn directory(&self) -> Directory<'_> {
+        if self.index.len() <= DENSE {
+            return Directory::Sorted(&self.index);
+        }
+        let (count, end) = self.index[0];
+        let (groups, _) = self.index[1..].as_chunks::<GROUP_SLOTS>();
+        Directory::Grouped {
+            groups,
+            count: count as usize,
+            end: u64::from(end),
+        }
+    }
+
     /// Number of entries.
     pub fn len(&self) -> usize {
-        self.index.len()
+        match self.directory() {
+            Directory::Sorted(entries) => entries.len(),
+            Directory::Grouped { count, .. } => count,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.len() == 0
     }
 
     /// All entries, read from the central directory one at a time (in no
@@ -461,9 +405,22 @@ impl ZipArchive {
         &'a self,
         storage: &'a dyn Storage,
     ) -> impl Iterator<Item = Result<Entry, ZipError>> + 'a {
-        self.index
-            .iter()
-            .map(move |&(_, offset)| self.entry_by_record(storage, offset))
+        let mut at = match self.directory() {
+            Directory::Sorted(_) => 0,
+            Directory::Grouped { groups, .. } => groups[0][0].0,
+        };
+        (0..self.len()).map(move |i| match self.directory() {
+            Directory::Sorted(entries) => self.entry_by_record(storage, entries[i].1),
+            Directory::Grouped { .. } => {
+                let offset = at;
+                let (head, name) = self.record(storage, offset)?;
+                let width = [28, 30, 32].iter().fold(RECORD as u32, |n, &pos| {
+                    n + u32::from(u16_at(&head, pos).unwrap_or(0))
+                });
+                at = offset.saturating_add(width);
+                entry(&head, name, offset)
+            }
+        })
     }
 
     /// The entry named `name` (the path inside the archive), read from the
@@ -472,18 +429,44 @@ impl ZipArchive {
     /// books made on systems that ignore case may not match their files.
     pub fn entry(&self, storage: &dyn Storage, name: &str) -> Result<Option<Entry>, ZipError> {
         let wanted = hash(name.as_bytes());
-        let first = self.index.partition_point(|&(h, _)| h < wanted);
         let mut folded = None;
-        for &(h, offset) in &self.index[first..] {
-            if h != wanted {
-                break;
-            }
+        let mut check = |offset| {
             let (head, found) = self.record(storage, offset)?;
             if found == name {
                 return entry(&head, found, offset).map(Some);
             }
             if folded.is_none() && found.eq_ignore_ascii_case(name) {
                 folded = Some((head, found, offset));
+            }
+            Ok(None)
+        };
+        match self.directory() {
+            Directory::Sorted(entries) => {
+                let first = entries.partition_point(|&(h, _)| h < wanted);
+                for &(h, offset) in &entries[first..] {
+                    if h != wanted {
+                        break;
+                    }
+                    if let Some(found) = check(offset)? {
+                        return Ok(Some(found));
+                    }
+                }
+            }
+            Directory::Grouped { groups, end, .. } => {
+                let mut piece = Piece::new(DIRECTORY)?;
+                let file = (storage, self.path.as_str(), end);
+                for group in groups.iter().filter(|g| may_have(g, wanted)) {
+                    let (offset, records) = group[0];
+                    let mut at = u64::from(offset);
+                    for _ in 0..records {
+                        let offset = at as u32;
+                        if piece.next_hash(file, &mut at)? == wanted
+                            && let Some(found) = check(offset)?
+                        {
+                            return Ok(Some(found));
+                        }
+                    }
+                }
             }
         }
         folded
@@ -679,7 +662,8 @@ pub struct EntryReader<'a> {
     /// Where the compressed data goes on, and how much of it is left.
     offset: u64,
     remaining: u64,
-    /// Compressed data read, of it `start..end` not yet inflated.
+    /// Compressed bytes at `start..end` while inflating. Holds the output
+    /// for stored entries and the final window after DEFLATE finishes.
     input: Vec<u8>,
     start: usize,
     end: usize,
@@ -775,7 +759,13 @@ impl EntryReader<'_> {
                 (self.position + written) & (window.len() - 1)
             };
             match status {
-                TINFLStatus::Done => self.done = true,
+                TINFLStatus::Done => {
+                    // Let the consumer use the decoder's memory while it
+                    // parses the last chunk (often the entire chapter).
+                    self.done = true;
+                    self.input = core::mem::take(window);
+                    self.inflate = None;
+                }
                 // A whole window that is full and, asked again, still wants
                 // to write: the content is longer than the entry's size. A
                 // first answer of "more output" only says the decoder has
@@ -811,6 +801,13 @@ impl EntryReader<'_> {
             Some((_, window)) => &window[range],
             None => &self.input[range],
         }
+    }
+
+    /// The bytes the next [`Self::chunk`] would yield, without consuming
+    /// them. A decoder can inspect a header and continue with this reader.
+    pub fn peek(&mut self, storage: &dyn Storage) -> Result<&[u8], ZipError> {
+        self.more(storage)?;
+        Ok(self.at_hand(self.left))
     }
 
     /// The next bytes of the entry, as many as are at hand; empty at its
@@ -1131,6 +1128,22 @@ mod tests {
     }
 
     #[test]
+    fn the_last_window_outlives_the_decoder() {
+        let data = text(8192);
+        let storage = OneFile(ZipBuilder::new().deflated("d", data.clone()).build());
+        let archive = ZipArchive::open(&storage, "x.zip").unwrap();
+        let entry = archive.entry(&storage, "d").unwrap().unwrap();
+        let mut reader = archive.reader(&storage, &entry).unwrap();
+        assert_eq!(reader.peek(&storage).unwrap(), data);
+        let mut first = [0; 1];
+        assert_eq!(reader.read(&storage, &mut first).unwrap(), 1);
+        assert!(reader.inflate.is_none());
+        assert_eq!(first[0], data[0]);
+        assert_eq!(reader.chunk(&storage).unwrap(), &data[1..]);
+        assert!(reader.chunk(&storage).unwrap().is_empty());
+    }
+
+    #[test]
     fn an_empty_last_block_after_a_full_window_is_read() {
         // zlib's flushes end a stream with an empty block once all content
         // is out: the whole window is full by then and must still take it.
@@ -1354,6 +1367,32 @@ mod tests {
             builder = builder.stored(name, name.as_bytes().to_vec());
         }
         (builder.build(), names)
+    }
+
+    #[test]
+    fn large_directories_keep_exact_names_and_record_offsets() {
+        let mut zip = ZipBuilder::new().stored("FIRST", b"A");
+        for i in 0..4097 {
+            zip = zip.stored(&alloc::format!("{i}.xhtml"), b"B");
+        }
+        let storage = OneFile(zip.stored("first", b"C").build());
+        let archive = ZipArchive::open(&storage, "large.zip").unwrap();
+        assert_eq!(archive.len(), 4099);
+        let Directory::Grouped { groups, .. } = archive.directory() else {
+            panic!()
+        };
+        assert!(groups.len() <= GROUPS);
+        for (i, item) in archive.entries(&storage).enumerate() {
+            let item = item.unwrap();
+            if i % 31 == 0 || i > 4096 {
+                assert_eq!(archive.entry(&storage, &item.name).unwrap(), Some(item));
+            }
+        }
+        assert_eq!(
+            archive.entry(&storage, "FiRsT").unwrap().unwrap().name,
+            "FIRST"
+        );
+        assert!(archive.entry(&storage, "missing").unwrap().is_none());
     }
 
     /// Indexing a book's archive took two reads an entry, each a call to

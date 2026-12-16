@@ -153,5 +153,6 @@ impl paperpaw_image::Source for &[u8]
 pub fn &[u8]::read(&mut self, &mut [u8]) -> core::result::Result<usize, paperpaw_image::ImageError>
 pub fn paperpaw_image::decode(paperpaw_image::Format, &mut dyn paperpaw_image::Source, paperpaw_image::Fit, &mut dyn paperpaw_image::ImageSink) -> core::result::Result<(), paperpaw_image::ImageError>
 pub fn paperpaw_image::dimensions(&[u8]) -> core::option::Option<(u32, u32)>
+pub fn paperpaw_image::heap_free() -> core::option::Option<usize>
 pub fn paperpaw_image::luma(u32, u32, u32) -> u8
 pub fn paperpaw_image::over_white(u8, u8) -> u8

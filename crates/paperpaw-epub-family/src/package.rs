@@ -20,29 +20,33 @@
 //!   presence marks a complete package cache.
 
 use alloc::borrow::Cow;
-use alloc::string::{String, ToString};
+use alloc::string::String;
+#[cfg(test)]
+use alloc::string::ToString;
 use alloc::vec::Vec;
 
-use paperpaw_sdk::Storage;
 use paperpaw_sdk::config;
 use paperpaw_sdk::digest::fnv1a64;
 use paperpaw_sdk::document::{DocumentError, Metadata, PageProgression};
 use paperpaw_sdk::xml::{Token, Tokenizer, local_name};
-use paperpaw_sdk::zip::{ZipArchive, ZipError};
+use paperpaw_sdk::zip::{EntryReader, ZipArchive, ZipError};
+use paperpaw_sdk::{Storage, StorageError};
 
 use crate::css;
-use crate::fallible;
+use crate::fallible::{self, TryExtend};
 use crate::obfuscation::Method;
 
 mod fonts;
 mod metadata;
 mod nav;
+mod spine;
 pub(crate) use fonts::fonts;
 use metadata::read_metadata;
 use nav::{read_nav, read_ncx};
+pub(crate) use spine::Spine;
 
 /// Bump when the cache format or the conversion changes.
-pub(crate) const CACHE_VERSION: u32 = 32;
+pub(crate) const CACHE_VERSION: u32 = 33;
 
 /// A chapter: where it is in the archive and its uncompressed size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +59,7 @@ pub(crate) struct Chapter {
 pub(crate) struct Package {
     pub metadata: Metadata,
     /// The spine in reading order.
-    pub spine: Vec<Chapter>,
+    pub spine: Spine,
     pub toc_len: u32,
     /// Archive path of the cover image, if the package names one.
     pub cover: Option<String>,
@@ -79,7 +83,8 @@ const MAX_CAPTURE: usize = 8 * 1024;
 const MAX_VALUE: usize = 512;
 const MAX_AUTHORS: usize = 16;
 const MAX_SUBJECTS: usize = 32;
-const MAX_SPINE: usize = 4096;
+/// The most references resolved in one pair of OPF passes.
+const BATCH: usize = 512;
 const MAX_STYLESHEETS: usize = 64;
 /// Longest `package.ini` read.
 const MAX_INI: usize = 32 * 1024;
@@ -96,12 +101,50 @@ fn path(cache: &str, name: &str) -> Result<String, DocumentError> {
     fallible::try_format!("{cache}/{name}")
 }
 
-pub(crate) fn error(e: paperpaw_sdk::zip::ZipError) -> DocumentError {
+pub(crate) fn error(e: ZipError) -> DocumentError {
     match e {
-        paperpaw_sdk::zip::ZipError::Storage(e) => DocumentError::Storage(e),
-        paperpaw_sdk::zip::ZipError::OutOfMemory => DocumentError::OutOfMemory,
-        other => DocumentError::Malformed(Cow::Owned(other.to_string())),
+        ZipError::Storage(e) => DocumentError::Storage(e),
+        ZipError::OutOfMemory => DocumentError::OutOfMemory,
+        other => match fallible::try_format!("{other}") {
+            Ok(message) => DocumentError::Malformed(Cow::Owned(message)),
+            Err(error) => error,
+        },
     }
+}
+
+/// Stage a verified entry, then release the inflater before parsing it.
+/// An image can be decoded during chapter conversion, so their scratch
+/// files have distinct names. Replace any file left by a reset.
+pub(crate) fn inflated<T>(
+    storage: &dyn Storage,
+    mut reader: EntryReader<'_>,
+    size: u32,
+    dir: &str,
+    name: &str,
+    read: impl FnOnce(&str) -> Result<T, DocumentError>,
+) -> Result<T, DocumentError> {
+    let path = path(dir, name)?;
+    let size = u64::from(size);
+    let result = (|| {
+        storage.write(&path, &[])?;
+        if storage.free_space().is_some_and(|free| free < size) {
+            return Err(StorageError::Full.into());
+        }
+        loop {
+            let chunk = reader.chunk(storage).map_err(error)?;
+            if chunk.is_empty() {
+                break;
+            }
+            storage.append(&path, chunk)?;
+        }
+        drop(reader);
+        if storage.size(&path)? != size {
+            return Err(StorageError::Io.into());
+        }
+        read(&path)
+    })();
+    let _ = storage.remove(&path);
+    result
 }
 
 fn malformed(message: &'static str) -> DocumentError {
@@ -113,7 +156,7 @@ fn malformed(message: &'static str) -> DocumentError {
 struct Sections<'a> {
     storage: &'a dyn Storage,
     archive: &'a ZipArchive,
-    spine: &'a [Chapter],
+    spine: &'a Spine,
     last: core::cell::RefCell<Option<(String, Option<u32>)>>,
 }
 
@@ -126,8 +169,7 @@ impl Sections<'_> {
             return *section;
         }
         let record = self.archive.entry(self.storage, file).ok()??.record();
-        let section = self.spine.iter().position(|c| c.record == record);
-        let section = section.and_then(|s| u32::try_from(s).ok());
+        let section = self.spine.position(self.storage, record).ok()?;
         // No room to keep the name only keeps no name.
         *last = fallible::string(file).ok().map(|name| (name, section));
         section
@@ -141,10 +183,11 @@ pub(crate) fn tokenize(
     name: &str,
     handle: &mut dyn FnMut(Token<'_>),
 ) -> Result<(), DocumentError> {
-    let entry = archive
-        .entry(storage, name)
-        .map_err(error)?
-        .ok_or_else(|| DocumentError::Malformed(Cow::Owned(alloc::format!("missing {name}"))))?;
+    let Some(entry) = archive.entry(storage, name).map_err(error)? else {
+        return Err(DocumentError::Malformed(Cow::Owned(fallible::try_format!(
+            "missing {name}"
+        )?)));
+    };
     let mut tokenizer = Tokenizer::new();
     let mut out_of_memory = false;
     archive
@@ -350,7 +393,7 @@ pub(crate) fn load(
     let Some((metadata, sections, toc_len, cover)) = parsed else {
         return Ok(None);
     };
-    let Some(spine) = load_spine(storage, cache, sections)? else {
+    let Some(spine) = Spine::load(storage, cache, sections)? else {
         return Ok(None);
     };
     Ok(Some(Package {
@@ -401,40 +444,6 @@ fn parse_ini(source: &str, book: &str) -> Option<(Metadata, usize, u32, Option<S
         return None;
     }
     Some((metadata, sections? as usize, toc_len?, cover))
-}
-
-/// The spine of `sections` chapters from `spine.bin`, read a few records
-/// at a time into a list made once: `None` where the file is not whole.
-fn load_spine(
-    storage: &dyn Storage,
-    cache: &str,
-    sections: usize,
-) -> Result<Option<Vec<Chapter>>, DocumentError> {
-    let file = path(cache, "spine.bin")?;
-    if sections == 0 || storage.size(&file).ok() != Some(sections as u64 * 8) {
-        return Ok(None);
-    }
-    let mut spine = Vec::new();
-    spine
-        .try_reserve_exact(sections)
-        .map_err(|_| DocumentError::OutOfMemory)?;
-    let mut buf = [0u8; FLUSH];
-    while spine.len() < sections {
-        let want = ((sections - spine.len()) * 8).min(buf.len());
-        let at = spine.len() as u64 * 8;
-        let mut filled = 0;
-        while filled < want {
-            match storage.read_at(&file, at + filled as u64, &mut buf[filled..want]) {
-                Ok(n) if n > 0 => filled += n,
-                _ => return Ok(None),
-            }
-        }
-        spine.extend(buf[..want].as_chunks::<8>().0.iter().map(|c| Chapter {
-            record: u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
-            size: u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
-        }));
-    }
-    Ok(Some(spine))
 }
 
 /// Writes `fonts.txt`: the fonts the stylesheets embed and how
@@ -506,11 +515,24 @@ fn write_fonts(
 /// has no room for them, as a chapter converted without them would be
 /// kept so.
 pub(crate) fn styles(storage: &dyn Storage, cache: &str) -> Result<css::Rules, DocumentError> {
-    let Some(data) = read_cache(storage, &path(cache, "styles.txt")?, MAX_STYLES)? else {
-        return Ok(css::Rules::default());
+    let file = path(cache, "styles.txt")?;
+    let size = match storage.size(&file) {
+        Ok(n) if n > MAX_STYLES as u64 => return Err(StorageError::TooLarge.into()),
+        Ok(n) => n,
+        Err(StorageError::NotFound) => return Ok(css::Rules::default()),
+        Err(error) => return Err(error.into()),
     };
+    // Small cache lines are at least four bytes. A file with more than
+    // 512 of them must also use the paged path, even if all are short.
+    if size > 8192 {
+        return css::Rules::from_file(storage, file, size);
+    }
+    let data = paperpaw_sdk::read_file(storage, &file, 8192)?;
+    if data.iter().filter(|&&b| b == b'\n').count() > 512 {
+        return css::Rules::from_file(storage, file, size);
+    }
     match String::from_utf8(data) {
-        Ok(text) => css::Rules::try_decode(&text).map_err(|_| DocumentError::OutOfMemory),
+        Ok(text) => css::Rules::try_decode(text),
         Err(_) => Ok(css::Rules::default()),
     }
 }
@@ -658,13 +680,16 @@ impl<'a> TocWriter<'a> {
 /// nothing written: its metadata, chapters and cover. The contents and
 /// how long they are, the stylesheets and the fonts come with [`build`],
 /// once the book is read (a walk of the library needs none of them).
-pub(crate) fn read(storage: &dyn Storage, archive: &ZipArchive) -> Result<Package, DocumentError> {
+pub(crate) fn read(
+    storage: &dyn Storage,
+    archive: &ZipArchive,
+    cache: &str,
+) -> Result<Package, DocumentError> {
     let opf_path = package_path(storage, archive)?;
-    let opf = read_metadata(storage, archive, &opf_path)?;
-    let items = read_manifest(storage, archive, &opf_path, &opf)?;
+    let (metadata, _, items, spine) = spine::resolve(storage, archive, &opf_path, cache, false)?;
     Ok(Package {
-        metadata: opf.metadata,
-        spine: items.spine,
+        metadata,
+        spine,
         toc_len: 0,
         cover: items.cover,
     })
@@ -677,7 +702,7 @@ pub(crate) fn read_book_metadata(
     archive: &ZipArchive,
     opf_path: &str,
 ) -> Result<Metadata, DocumentError> {
-    Ok(read_metadata(storage, archive, opf_path)?.metadata)
+    Ok(read_metadata(storage, archive, opf_path, 0)?.metadata)
 }
 
 /// Whether a package of some book is in the cache: of another book or
@@ -721,25 +746,18 @@ pub(crate) fn build(
     book: &str,
 ) -> Result<Package, DocumentError> {
     let opf_path = package_path(storage, archive)?;
-    let opf = read_metadata(storage, archive, &opf_path)?;
-    let items = read_manifest(storage, archive, &opf_path, &opf)?;
-    // The spine's ids are done with.
-    let Opf {
-        metadata,
-        identifier,
-        ..
-    } = opf;
+    let (metadata, identifier, items, spine) =
+        spine::resolve(storage, archive, &opf_path, cache, true)?;
     let toc_len = write_toc(
         storage,
         archive,
         cache,
-        &items.spine,
+        &spine,
         items.nav.as_deref(),
         items.ncx.as_deref(),
     )?;
-    write_spine(storage, cache, &items.spine)?;
     write_styles(storage, archive, cache, &items.stylesheets, &identifier)?;
-    let sections = items.spine.len();
+    let sections = spine.len();
     let cover = items.cover.as_deref();
     // `package.ini` marks the files appended before it complete: they reach
     // the card first (see `CachePaths::complete`).
@@ -747,7 +765,7 @@ pub(crate) fn build(
     write_ini(storage, cache, &metadata, sections, toc_len, cover, book)?;
     Ok(Package {
         metadata,
-        spine: items.spine,
+        spine,
         toc_len,
         cover: items.cover,
     })
@@ -774,9 +792,10 @@ pub(crate) fn package_path(
 /// What the first pass over the package document finds.
 struct Opf {
     metadata: Metadata,
-    /// The spine's ids (hashed: 8 bytes each), sorted, with their places
-    /// in it.
-    spine_ids: Vec<(u64, u32)>,
+    /// Sorted by hash. Verify the complete id in the packed names.
+    spine_ids: Vec<(u64, u32, u32)>,
+    names: String,
+    references: usize,
     /// The NCX's id, as the spine names it.
     ncx_id: Option<u64>,
     /// EPUB 2's cover, as `<meta name="cover">` names it.
@@ -842,9 +861,18 @@ fn read_manifest(
                 return Ok(());
             }
             let get = |n| attrs.get(n).unwrap_or_default();
-            let id = fnv1a64(get("id").as_bytes());
-            let first = spine_ids.partition_point(|&(h, _)| h < id);
-            let positions = spine_ids[first..].iter().take_while(|&&(h, _)| h == id);
+            let name = get("id");
+            let id = fnv1a64(name.as_bytes());
+            let first = spine_ids.partition_point(|&(h, ..)| h < id);
+            let positions = spine_ids[first..]
+                .iter()
+                .take_while(|&&(h, ..)| h == id)
+                .filter(|&&(_, _, at)| {
+                    opf.names
+                        .get(at as usize..)
+                        .and_then(|s| s.split_once('\0'))
+                        .is_some_and(|(s, _)| s == name)
+                });
             let is_nav = get("properties").split_whitespace().any(|p| p == "nav");
             let is_ncx = ncx_id == Some(id);
             let media_type = get("media-type");
@@ -867,7 +895,7 @@ fn read_manifest(
             if is_css && stylesheets.len() < MAX_STYLESHEETS {
                 fallible::push(&mut stylesheets, fallible::string(&path)?)?;
             }
-            for &(_, position) in positions {
+            for &(_, position, _) in positions {
                 match archive.entry(storage, &path) {
                     Ok(Some(entry)) => {
                         chapters[position as usize] = Chapter {
@@ -899,9 +927,6 @@ fn read_manifest(
     }
     let mut spine = chapters;
     spine.retain(|chapter| *chapter != MISSING);
-    if spine.is_empty() {
-        return Err(malformed("empty spine"));
-    }
     Ok(Items {
         spine,
         nav,
@@ -917,7 +942,7 @@ fn write_toc(
     storage: &dyn Storage,
     archive: &ZipArchive,
     cache: &str,
-    spine: &[Chapter],
+    spine: &Spine,
     nav: Option<&str>,
     ncx: Option<&str>,
 ) -> Result<u32, DocumentError> {
@@ -1012,21 +1037,6 @@ fn only_out_of_memory(read: Result<(), DocumentError>) -> Result<(), DocumentErr
     }
 }
 
-/// Writes where the chapters are in the archive, a few at a time.
-fn write_spine(storage: &dyn Storage, cache: &str, spine: &[Chapter]) -> Result<(), DocumentError> {
-    let file = path(cache, "spine.bin")?;
-    storage.write(&file, &[])?;
-    let mut buf = [0u8; FLUSH];
-    for chapters in spine.chunks(FLUSH / 8) {
-        for (record, chapter) in buf.as_chunks_mut::<8>().0.iter_mut().zip(chapters) {
-            record[..4].copy_from_slice(&chapter.record.to_le_bytes());
-            record[4..].copy_from_slice(&chapter.size.to_le_bytes());
-        }
-        storage.append(&file, &buf[..chapters.len() * 8])?;
-    }
-    Ok(())
-}
-
 /// Writes the book's styles and its fonts.
 fn write_styles(
     storage: &dyn Storage,
@@ -1037,48 +1047,65 @@ fn write_styles(
 ) -> Result<(), DocumentError> {
     // Stylesheets, one at a time; a damaged one is skipped.
     let mut rules = css::Rules::default();
+    let file = path(cache, "styles.txt")?;
+    storage.write(&file, &[])?;
+    let mut written = 0;
     for path in stylesheets {
         let mut parser = css::Parser::new(dir_of(path))?;
         let Ok(Some(entry)) = archive.entry(storage, path) else {
             continue;
         };
-        let mut pending: Vec<u8> = Vec::new();
-        let mut out_of_memory = false;
+        let mut pending = Vec::new();
+        let mut flushed = Ok(());
         let streamed = archive.stream(storage, &entry, &mut |chunk| {
-            out_of_memory = pending.try_reserve(chunk.len()).is_err();
-            if out_of_memory {
-                return false;
+            // A ZIP window can hold 32 KiB. Only an incomplete UTF-8
+            // sequence needs to survive from one piece to the next.
+            for piece in chunk.chunks(1024) {
+                if pending.try_extend_from_slice(piece).is_err() {
+                    rules.out_of_memory = true;
+                    return false;
+                }
+                feed_utf8(&mut pending, &mut |text| parser.feed(text, &mut rules));
+                if rules.buffered() >= CACHE_FLUSH {
+                    flushed = rules.flush(storage, &file, &mut written);
+                }
+                if rules.out_of_memory || flushed.is_err() {
+                    return false;
+                }
             }
-            pending.extend_from_slice(chunk);
-            feed_utf8(&mut pending, &mut |text| parser.feed(text, &mut rules));
-            !rules.out_of_memory
+            true
         });
-        // A damaged stylesheet is passed over; one the heap had no room
-        // for would be missed in the cache.
-        if out_of_memory || rules.out_of_memory || streamed == Err(ZipError::OutOfMemory) {
+        flushed?;
+        // A damaged stylesheet is passed over. Missing rules for lack of
+        // memory must not become a permanent cache entry.
+        if rules.out_of_memory || streamed == Err(ZipError::OutOfMemory) {
             return Err(DocumentError::OutOfMemory);
         }
     }
-    write_rules(storage, &path(cache, "styles.txt")?, &rules)?;
+    write_rules(storage, &file, &rules, written)?;
     write_fonts(storage, archive, cache, &rules.faces, identifier)?;
     drop(rules);
     Ok(())
 }
 
-/// The longest `styles.txt` read, and so written: the book's styles are read
-/// whole, on a heap of a few hundred KiB.
-const MAX_STYLES: usize = 64 * 1024;
+/// Limit storage amplification separately from the size read into RAM.
+pub(crate) const MAX_STYLES: usize = 256 * 1024;
 
-/// Writes `rules` to `file` in their cache form, a few lines at a time. The
-/// lines that would make it longer than [`MAX_STYLES`] are left out: a
-/// longer file is not read, and the book would lose all its styles.
-fn write_rules(storage: &dyn Storage, file: &str, rules: &css::Rules) -> Result<(), DocumentError> {
-    storage.write(file, &[])?;
+/// Append the names of the font families and the last batch of rules.
+fn write_rules(
+    storage: &dyn Storage,
+    file: &str,
+    rules: &css::Rules,
+    mut written: usize,
+) -> Result<(), DocumentError> {
     let mut lines = String::new();
-    let mut written = 0;
     let mut failed: Option<DocumentError> = None;
     let encoded = rules.encode_lines(&mut |line| {
-        if failed.is_some() || written + lines.len() + line.len() > MAX_STYLES {
+        if failed.is_some() {
+            return;
+        }
+        if written + lines.len() + line.len() > MAX_STYLES {
+            failed = Some(StorageError::TooLarge.into());
             return;
         }
         if let Err(e) = fallible::push_str(&mut lines, line) {
@@ -1277,14 +1304,19 @@ mod tests {
             .map(|i| alloc::format!(".c{i}{long} {{ text-align: center }}\n"))
             .collect();
         parser.feed(&css, &mut rules);
-        assert_eq!(rules.rules.len(), 500);
+        assert_eq!(rules.entries().len(), 500);
         let storage = paperpaw_sdk::MemoryStorage::new();
-        write_rules(&storage, "cache/styles.txt", &rules).unwrap();
+        write_rules(&storage, "cache/styles.txt", &rules, 0).unwrap();
         let size = storage.size("cache/styles.txt").unwrap();
         assert!(size <= MAX_STYLES as u64, "{size} bytes");
-        let read = styles(&storage, "cache").unwrap();
-        assert!(read.rules.len() > 250, "{} rules", read.rules.len());
-        assert_eq!(read.rules[..], rules.rules[..read.rules.len()]);
+        let mut read = styles(&storage, "cache").unwrap();
+        for n in [0, 250, 499] {
+            let class = alloc::format!("c{n}{long}");
+            assert_eq!(
+                read.lookup(&storage, "p", &class).unwrap(),
+                rules.props("p", &class)
+            );
+        }
     }
 
     /// `package.ini` is the text `config::set_all` made of its entries
