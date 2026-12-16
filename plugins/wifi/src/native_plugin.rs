@@ -78,6 +78,16 @@ enum View {
     Phone(phone::PhoneView),
 }
 
+/// A search requested by the Wi-Fi page. The first pass after switching
+/// the radio on can miss every network. A second empty result is final.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum PageScan {
+    #[default]
+    Idle,
+    First,
+    Retry,
+}
+
 /// The interface-7 Wi-Fi plugin.
 #[derive(Debug, Default)]
 pub struct NativeWifi {
@@ -87,6 +97,7 @@ pub struct NativeWifi {
     /// Opened with the setup with a phone.
     net: Option<Net>,
     screens: Screens<View>,
+    page_scan: PageScan,
     policy: Policy,
     /// The password being asked for, and the network it is for.
     asked: Option<(RequestId, String)>,
@@ -146,6 +157,9 @@ impl Plugin for NativeWifi {
             }
             Event::WifiChanged { now_ms, state, .. } if token == WIFI_CHANGED => {
                 self.radio_off = state == WifiLinkState::Off;
+                if self.radio_off {
+                    self.page_scan = PageScan::Idle;
+                }
                 self.radio_changed(host, now_ms)?;
                 self.say_connected(host, state == WifiLinkState::Connected)
             }
@@ -155,9 +169,9 @@ impl Plugin for NativeWifi {
             Event::NetworkIdle { now_ms, .. } if token == NETWORK_IDLE => {
                 self.network_idle(host, now_ms)
             }
-            Event::WifiScanned { now_ms, .. } if token == WIFI_SCANNED => {
-                self.wifi_scanned(host, now_ms)
-            }
+            Event::WifiScanned {
+                now_ms, networks, ..
+            } if token == WIFI_SCANNED => self.wifi_scanned(host, now_ms, networks),
             Event::WifiDone(done) if token == WIFI_DONE => {
                 self.phone_hosted(host, &done)?;
                 self.wifi_done(host, &done)
@@ -353,7 +367,10 @@ impl NativeWifi {
     /// copied in the states that have them.
     fn read_named(&self, host: &Host<'_>) -> Result<Named, Error> {
         let named = self.with_wifi(host, |wifi| {
-            let info = Self::info_of(wifi);
+            let mut info = Self::info_of(wifi);
+            // The host applies commands after this callback. The rows built
+            // now must already say that the search is in progress.
+            info.scanning |= self.page_scan != PageScan::Idle && info.radio.is_on();
             let (ssid, address) = (
                 if matches!(info.radio, Radio::Joining | Radio::Online) {
                     copy(wifi.ssid())?
@@ -699,7 +716,7 @@ impl NativeWifi {
     ) -> Result<(), Error> {
         self.ensure(host)?;
         let view = if token == PAGE_TOKEN {
-            self.search_if_idle(host)?;
+            self.search_if_idle(host, PageScan::First, &self.read_info(host)?)?;
             let info = self.read_named(host)?;
             let reach = self.reach(host, &info)?;
             View::Page(self.read_page(host, &info, reach)?)
@@ -722,29 +739,34 @@ impl NativeWifi {
         self.screens.open(instance, view)
     }
 
-    /// Looks for networks once the radio is switched on (`Radio::On`, not
-    /// joined or joining) while a Wi-Fi screen is open, as opening the page
-    /// with the radio on does: the device scans only when asked, and the list
-    /// of networks would stay empty until the reader asks again.
-    fn search_if_switched_on(&mut self, host: &Host<'_>) -> Result<(), Error> {
+    /// Search only while the page is open and the radio is free.
+    fn search_open_page(
+        &mut self,
+        host: &Host<'_>,
+        pass: PageScan,
+        info: &Info,
+    ) -> Result<(), Error> {
         let open =
             self.screens.top(PAGE_TOKEN).is_some() || self.screens.top(NETWORKS_TOKEN).is_some();
-        if open && self.read_info(host)?.radio == Radio::On {
-            self.search_if_idle(host)?;
+        if open && info.radio == Radio::On && !self.policy.phone {
+            self.search_if_idle(host, pass, info)?;
         }
         Ok(())
     }
 
-    /// Looks for networks if the radio is on and nothing else goes on (a scan
-    /// takes the radio's time).
-    fn search_if_idle(&mut self, host: &Host<'_>) -> Result<(), Error> {
-        let info = self.read_info(host)?;
+    fn search_if_idle(
+        &mut self,
+        host: &Host<'_>,
+        pass: PageScan,
+        info: &Info,
+    ) -> Result<(), Error> {
         if info.radio.is_on()
             && !info.scanning
+            && self.page_scan == PageScan::Idle
             && self.policy.goal == crate::native_policy::Goal::Nothing
         {
-            let mut scratch = [0; 64];
-            CommandSender::new(host, &mut scratch).wifi_scan()?;
+            CommandSender::new(host, &mut [0; 64]).wifi_scan()?;
+            self.page_scan = pass;
         }
         Ok(())
     }
@@ -940,12 +962,9 @@ impl NativeWifi {
                 if let Some(network) = view.network(index)? {
                     self.network(host, &network)
                 } else {
-                    // The last row: look again, unless a scan runs.
-                    if !self.read_info(host)?.scanning {
-                        let mut scratch = [0; 64];
-                        CommandSender::new(host, &mut scratch).wifi_scan()?;
-                    }
-                    redraw(host)
+                    // The last row asks for a fresh search.
+                    self.search_if_idle(host, PageScan::First, &self.read_info(host)?)?;
+                    self.reread(host)
                 }
             }
             Some(View::Phone(_)) => {

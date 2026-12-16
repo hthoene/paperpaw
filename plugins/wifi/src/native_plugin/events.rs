@@ -29,7 +29,7 @@ use paperpaw_ui_kit::mem::{SERVICE_BUFFER, buffer};
 use paperpaw_ui_kit::text::copy;
 
 use super::views::Info;
-use super::{NativeWifi, ON_DEMAND, WHILE_CHARGING, native_known, native_model};
+use super::{NativeWifi, ON_DEMAND, PageScan, WHILE_CHARGING, native_known, native_model};
 use crate::native_policy::{Failure, Goal, Known, Net, Password, Radio};
 use crate::native_radio::{Action, Facts, Notice, Timer};
 
@@ -441,8 +441,17 @@ impl NativeWifi {
 
     /// Networks were found: the next network joined before, another scan, or
     /// the failure told.
-    pub(super) fn wifi_scanned(&mut self, host: &Host<'_>, now_ms: u64) -> Result<(), Error> {
+    pub(super) fn wifi_scanned(
+        &mut self,
+        host: &Host<'_>,
+        now_ms: u64,
+        networks: u32,
+    ) -> Result<(), Error> {
+        let pass = core::mem::take(&mut self.page_scan);
         let seen = self.seen(host, now_ms, self.round_need())?;
+        if pass == PageScan::First && networks == 0 {
+            self.search_open_page(host, PageScan::Retry, &seen.info)?;
+        }
         let actions = self.policy.on_scanned(&seen.facts())?;
         self.act(host, actions)?;
         self.phone_scanned(host)?;
@@ -483,7 +492,7 @@ impl NativeWifi {
         let seen = self.seen(host, now_ms, need)?;
         let actions = self.policy.on_changed(&seen.facts())?;
         self.act(host, actions)?;
-        self.search_if_switched_on(host)?;
+        self.search_open_page(host, PageScan::First, &seen.info)?;
         self.phone_changed(host, now_ms)?;
         self.reread(host)
     }

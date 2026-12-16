@@ -1268,3 +1268,27 @@ fn a_keyboard_paired_on_the_bluetooth_page_types_at_once() {
         paired.stdout
     );
 }
+
+#[test]
+fn wifi_shows_search_until_the_first_result_and_on_refresh() {
+    let run = run(
+        "wifi-search",
+        "xteink-x4",
+        "run:wifi.open,wait:700,confirm,wait:400,describe,wait:2500,describe,\
+         open:wifi.networks,wait:500,left,wait:200,confirm,wait:400,describe,wait:2500,describe",
+        &["--network", "fixtures", "--set", "wifi.on-demand=off"],
+    );
+    assert!(run.ok, "{}", run.stderr);
+    let output = &run.stdout;
+    assert!(!output.contains("No networks found"), "{output}");
+    assert!(
+        output.contains("Networks, Looking for networks"),
+        "{output}"
+    );
+    assert!(output.contains("Networks, 3 in reach"), "{output}");
+    assert!(
+        output.contains("Look for networks again, Looking for networks"),
+        "{output}"
+    );
+    assert!(output.contains("Look for networks again\""), "{output}");
+}
